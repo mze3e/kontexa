@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kontexa"
+version = "0.0.1"
+description = "Open-source governed agent runtime built on Kognita. Every model call through kognita serve, every tool call through Kognita's MCP proxy."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ahmed Muzammil" }]
+keywords = [
+    "agent-runtime",
+    "governance",
+    "ai-gateway",
+    "mcp",
+    "kognita",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Legal Industry",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security",
+]
+
+# Early alpha scaffold. The core stays dependency-light, like Kognita.
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+kontexa = "kontexa.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mze3e/kontexa"
+Repository = "https://github.com/mze3e/kontexa"
+Issues = "https://github.com/mze3e/kontexa/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kontexa"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/kontexa/**",
+    "tests/**",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]

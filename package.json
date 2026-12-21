@@ -1,0 +1,48 @@
+{
+  "name": "kontexa",
+  "version": "0.0.1",
+  "description": "Open-source governed agent runtime built on Kognita. Every model call through kognita serve, every tool call through Kognita's MCP proxy.",
+  "license": "MIT",
+  "author": "Ahmed Muzammil",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js"
+    }
+  },
+  "bin": {
+    "kontexa": "./bin/kontexa.js"
+  },
+  "files": [
+    "src/index.js",
+    "src/index.d.ts",
+    "bin/kontexa.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mze3e/kontexa.git"
+  },
+  "homepage": "https://github.com/mze3e/kontexa",
+  "bugs": {
+    "url": "https://github.com/mze3e/kontexa/issues"
+  },
+  "keywords": [
+    "kontexa",
+    "kognita",
+    "agent-runtime",
+    "governance",
+    "ai-gateway",
+    "mcp"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
