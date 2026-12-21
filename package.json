@@ -14,12 +14,12 @@
     }
   },
   "bin": {
-    "kontexa": "./bin/kontexa.js"
+    "kontexa": "bin/kontexa.js"
   },
   "files": [
-    "src/index.js",
-    "src/index.d.ts",
+    "src",
     "bin/kontexa.js",
+    "docs/PLAN.md",
     "README.md",
     "LICENSE"
   ],

@@ -1,35 +1,15 @@
 # Kontexa
 
-**Open-source governed agent runtime built on Kognita.**
+Kontexa is an open-source governed agent runtime built on Kognita. The JavaScript 0.0.1 core provides a bounded agent loop, sessions, Kognita gateway and tool decision clients, suspend and resume, EVOLVE labels, and an AG-UI event stream. The Python package remains an early scaffold.
 
-Kontexa is part of the [Kognita](https://github.com/mze3e/kognita) ecosystem. It runs agents under governance by architecture, not by instructions in a prompt: every action an agent takes is checked by Kognita before it happens, and the decision is recorded in Kognita's evidence chain.
+Every model call goes through `kognita serve`, and each registered tool call requires a Kognita decision and evidence. Denial, escalation, missing evidence, errors, and unknown outcomes fail closed. Human approval suspends execution; resume requires an explicit approval verified by Kognita for the exact action. Kontexa does not evaluate policy, hold provider keys, or maintain a separate audit log. Kognita's evidence chain is the audit record. Channel adapters can consume the event stream and invoke the runtime without commercial dependencies.
 
-> **Status: 0.0.1 early alpha.** This release is a placeholder scaffold that reserves the `kontexa` name on npm and PyPI. It exposes a version and a short description only. APIs will change without notice.
-
-## Design
-
-- **Every model call goes through `kognita serve`.** Model traffic passes Kognita's AI gateway, which authorises the request before it reaches a provider and records the outcome.
-- **Every tool and MCP call goes through Kognita's MCP proxy and `decide()`.** Tool use is checked against policy before it runs, and every decision cites the rule it applied.
-- **Fail closed.** If a check cannot be made, or the evidence cannot be recorded, the action does not proceed. Outcomes are ordered DENY > ESCALATE > HUMAN_APPROVAL > ALLOW.
-- **Governance by architecture.** Guardrails live in the path the agent must take, not in instructions the model is asked to follow.
-
-## Packages
-
-This repository holds two packages:
-
-- JavaScript: `npm install kontexa` (source in `src/`, CLI in `bin/`)
-- Python: `pip install kontexa` (source in `python/`)
-
-```bash
-npm install kontexa
-npx kontexa info
+```sh
+npm test
+node bin/kontexa.js info
+node bin/kontexa.js doctor --gateway http://localhost:8000
 ```
 
-```bash
-pip install kontexa
-kontexa info
-```
+Doctor also accepts `KOGNITA_GATEWAY_URL` and fails if the gateway is unreachable. Configure a `KognitaGatewayClient`, a `GovernedToolDispatcher`, and a `GovernedRuntime` with an agent manifest to run a turn. The gateway returns `governance` containing `decisionId`, `evidenceId`, and nonempty string `citations`. The decision endpoint returns those references and an `outcome`. For resumed actions it must also return an `approval` with `approved: true`, a named `approver`, and the matching decision, evidence, run, agent, tool and arguments hash. These contracts should be adapted to the deployed Kognita service before integration.
 
-## License
-
-MIT. See [LICENSE](LICENSE).
+See [the plan](docs/PLAN.md) for the architecture and roadmap. MIT licensed; see [LICENSE](LICENSE).
