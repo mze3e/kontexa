@@ -51,7 +51,7 @@ export class GatewayApprovalAdapter {
   }
 }
 export class ApprovalInbox {
-  constructor({ checkpointStore, gateway, approvalAdapter, resume, runtime }) { if (!checkpointStore || (!gateway && !approvalAdapter)) throw new TypeError('Checkpoint store and approval adapter required'); this.checkpointStore = checkpointStore; this.approvalAdapter = approvalAdapter ?? new GatewayApprovalAdapter(gateway); this.resume = resume ?? (runtime && ((id, proof) => runtime.resumeFromCheckpoint(id, proof))); }
+  constructor({ checkpointStore, gateway, approvalAdapter, resume, runtime, workloadTokenProvider }) { if (!checkpointStore || (!gateway && !approvalAdapter)) throw new TypeError('Checkpoint store and approval adapter required'); this.checkpointStore = checkpointStore; this.approvalAdapter = approvalAdapter ?? new GatewayApprovalAdapter(gateway); this.workloadTokenProvider = workloadTokenProvider; this.resume = resume ?? (runtime && (async (id, proof) => runtime.resumeFromCheckpoint(id, proof, { workloadToken: await workloadTokenProvider?.(id) })));  }
   async list(filter) { return (await this.checkpointStore.listPending(filter)).map(ApprovalCard); }
   async get(id) { const record = await this.checkpointStore.get(id); return record ? ApprovalCard(record) : null; }
   async decide(id, decision, identity) {
@@ -66,7 +66,7 @@ export class ApprovalInbox {
     if (decision.decision === 'deny') await this.checkpointStore.markClosed(id, 'denied', { decisionId: result.decisionId, evidenceId: result.evidenceId });
     else {
       await this.checkpointStore.markApproved(id, { decisionId: result.decisionId, evidenceId: result.evidenceId });
-      await this.resume(id, result);
+      try { const run = await this.resume(id, result); return { ...result, approvalOutcome: 'approved', runOutcome: 'resumed', run }; } catch { return { ...result, approvalOutcome: 'approved', runOutcome: 'error' }; }
     }
     return result;
   }

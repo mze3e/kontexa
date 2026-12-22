@@ -6,8 +6,8 @@ const copy = value => value == null ? value : structuredClone(value);
 function transition(items, id, status, resolution) {
   const item = items[id];
   if (!item || !((status === 'approved' && item.status === 'pending') || (status === 'resuming' && ['pending', 'approved'].includes(item.status)) || (status === 'resumed' && item.status === 'resuming') || (['denied', 'expired', 'cancelled'].includes(status) && ['pending', 'approved'].includes(item.status)))) throw new Error('Checkpoint state conflict');
-  if (status === 'resumed' && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) throw new Error('Checkpoint expired');
-  item.status = status; if (['resumed', 'denied', 'expired', 'cancelled'].includes(status)) { delete item.toolArgs; delete item.resumePayload; } item.updatedAt = new Date().toISOString(); item.resolution = copy(resolution);
+  if (status === 'resuming' && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) throw new Error('Checkpoint expired');
+  item.status = status; if (status === 'resuming') item.claimedAt = new Date().toISOString(); if (['resumed', 'denied', 'expired', 'cancelled'].includes(status)) { delete item.toolArgs; delete item.resumePayload; } item.updatedAt = new Date().toISOString(); item.resolution = copy(resolution);
   return copy(item);
 }
 export class InMemoryCheckpointStore {
@@ -16,6 +16,7 @@ export class InMemoryCheckpointStore {
   async get(id) { return copy(this.items[id] ?? null); }
   async findByApprovalId(id) { const matches = Object.values(this.items).filter(item => String(item.approvalId) === String(id)); return copy(matches.find(item => ['pending', 'approved', 'resuming'].includes(item.status)) ?? matches[0] ?? null); }
   async listPending(filter = {}) { for (const item of Object.values(this.items)) if (item.status === 'pending' && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) transition(this.items, item.checkpointId, 'expired', {}); return copy(Object.values(this.items).filter(item => item.status === 'pending' && Object.entries(filter).every(([key, value]) => item[key] === value))); }
+  async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async markApproved(id, resolution) { return transition(this.items, id, 'approved', resolution); }
   async claimResuming(id) { return transition(this.items, id, 'resuming', {}); }
   async markResumed(id, resolution) { return transition(this.items, id, 'resumed', resolution); }
@@ -28,7 +29,7 @@ export class FileCheckpointStore {
     const lock = `${this.path}.lock`;
     let acquired = false;
     const nonce = randomUUID();
-    for (let i = 0; i < 500; i++) { try { await mkdir(lock); await writeFile(`${lock}/owner.json`, JSON.stringify({ pid: process.pid, nonce, timestamp: Date.now() }), { flag: 'wx', mode: 0o600 }); acquired = true; break; } catch (error) { if (error.code !== 'EEXIST') throw error; try { const info = await stat(lock); if (Date.now() - info.mtimeMs > this.staleLockMs) { const owner = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); let alive = false; if (Number.isInteger(owner.pid)) { try { process.kill(owner.pid, 0); alive = true; } catch (e) { if (e.code !== 'ESRCH') alive = true; } } if (!alive) { const stale = `${lock}.stale.${randomUUID()}`; try { await rename(lock, stale); await rm(stale, { recursive: true, force: true }); } catch (e) { if (!['ENOENT', 'EEXIST'].includes(e.code)) throw e; } } } } catch (e) { if (e.code !== 'ENOENT') throw e; } await new Promise(resolve => setTimeout(resolve, 10)); } }
+    for (let i = 0; i < 500; i++) { try { await mkdir(lock); await writeFile(`${lock}/owner.json`, JSON.stringify({ pid: process.pid, nonce, timestamp: Date.now() }), { flag: 'wx', mode: 0o600 }); const current = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); if (current.nonce !== nonce) continue; acquired = true; break; } catch (error) { if (error.code !== 'EEXIST') throw error; try { const info = await stat(lock); if (Date.now() - info.mtimeMs > this.staleLockMs) { const owner = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); let alive = false; if (Number.isInteger(owner.pid)) { try { process.kill(owner.pid, 0); alive = true; } catch (e) { if (e.code !== 'ESRCH') alive = true; } } if (!alive) { const stale = `${lock}.stale.${randomUUID()}`; try { const latestInfo = await stat(lock); const latest = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); if (latestInfo.ino !== info.ino || latestInfo.mtimeMs !== info.mtimeMs || latest.nonce !== owner.nonce || latest.pid !== owner.pid || Date.now() - latestInfo.mtimeMs <= this.staleLockMs) continue; await rename(lock, stale); const moved = JSON.parse(await readFile(`${stale}/owner.json`, 'utf8').catch(() => '{}')); if (moved.nonce !== owner.nonce) { try { await rename(stale, lock); } catch {} } else await rm(stale, { recursive: true, force: true }); } catch (e) { if (!['ENOENT', 'EEXIST'].includes(e.code)) throw e; } } } } catch (e) { if (e.code !== 'ENOENT') throw e; } await new Promise(resolve => setTimeout(resolve, 10)); } }
     if (!acquired) throw new Error('Checkpoint store lock unavailable');
     let temp;
     try {
@@ -43,6 +44,7 @@ export class FileCheckpointStore {
   get(id) { return this.locked(s => s.get(id)); }
   findByApprovalId(id) { return this.locked(s => s.findByApprovalId(id)); }
   listPending(filter) { return this.locked(s => s.listPending(filter), true); }
+  recoverResuming(id, staleMs) { return this.locked(s => s.recoverResuming(id, staleMs), true); }
   markApproved(id, resolution) { return this.locked(s => s.markApproved(id, resolution), true); }
   claimResuming(id) { return this.locked(s => s.claimResuming(id), true); }
   markResumed(id, resolution) { return this.locked(s => s.markResumed(id, resolution), true); }
