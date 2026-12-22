@@ -6,23 +6,23 @@ import { VERSION, describe } from "../src/index.js";
 
 const cli = fileURLToPath(new URL("../bin/kontexa.js", import.meta.url));
 
-test("VERSION is 0.0.1", () => {
-  assert.equal(VERSION, "0.0.1");
+test("VERSION is 0.1.0", () => {
+  assert.equal(VERSION, "0.1.0");
 });
 
 test("describe() returns package metadata", () => {
   const info = describe();
   assert.equal(info.name, "Kontexa");
-  assert.equal(info.version, "0.0.1");
+  assert.equal(info.version, "0.1.0");
   assert.equal(info.homepage, "https://github.com/mze3e/kontexa");
 });
 
 test("CLI --version", () => {
   const out = execFileSync(process.execPath, [cli, "--version"], { encoding: "utf8" });
-  assert.equal(out.trim(), "kontexa 0.0.1");
+  assert.equal(out.trim(), "kontexa 0.1.0");
 });
 
 test("CLI info", () => {
   const out = execFileSync(process.execPath, [cli, "info"], { encoding: "utf8" });
-  assert.match(out, /version: 0\.0\.1/);
+  assert.match(out, /version: 0\.1\.0/);
 });

@@ -1,4 +1,4 @@
-export declare const VERSION: "0.0.1";
+export declare const VERSION: "0.1.0";
 
 export interface KontexaDescription {
   name: string;

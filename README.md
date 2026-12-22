@@ -1,6 +1,6 @@
 # Kontexa
 
-Kontexa is an open-source governed agent runtime built on Kognita. The JavaScript 0.0.1 core provides a bounded agent loop, sessions, Kognita gateway and tool decision clients, suspend and resume, EVOLVE labels, and an AG-UI event stream. The Python package remains an early scaffold.
+Kontexa is an open-source governed agent runtime built on Kognita. The JavaScript 0.1.0 core provides a bounded agent loop, sessions, Kognita gateway and tool decision clients, suspend and resume, EVOLVE labels, and an AG-UI event stream. The Python package remains an early scaffold.
 
 Every model call goes through `kognita serve`, and each registered tool call requires a Kognita decision and evidence. Denial, escalation, missing evidence, errors, and unknown outcomes fail closed. Human approval suspends execution; resume requires an explicit approval verified by Kognita for the exact action. Kontexa does not evaluate policy, hold provider keys, or maintain a separate audit log. Kognita's evidence chain is the audit record. Channel adapters can consume the event stream and invoke the runtime without commercial dependencies.
 
