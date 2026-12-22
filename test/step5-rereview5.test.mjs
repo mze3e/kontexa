@@ -356,3 +356,90 @@ test('approved delegation retries an outage before a tool but closes before side
   assert.equal((await store.get('side-effect')).status, 'resumed');
   await assert.rejects(runner.resumeDelegation(args('side-effect')));
 });
+
+test('delegation uses a real payment guard before a child side effect', async t => {
+  let payments = 0;
+  const url = await listen(t, async (req, res) => {
+    const body = await read(req);
+    if (req.url.includes('/chat/')) {
+      if ((body.messages ?? []).some(message => message.role === 'tool')) return json(res, { ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] });
+      return json(res, { ...refs, choices: [{ message: { role: 'assistant', tool_calls: [{ id: 'c', function: { name: 'pay', arguments: '{}' } }] } }] });
+    }
+    return json(res, { ...refs, outcome: 'ALLOW' });
+  });
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  dispatcher.register('pay', () => { payments++; return {}; }, profile.profileHash);
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
+  const parent = { agentId: 'parent', useCase: 'research', runId: 'parent-run', sessionId: 's', purpose: 'research', subject: 's' };
+  const child = { agentId: 'child', maxSteps: 3, allowedTools: ['pay'], messages: [], model: 'm', sandboxProfile: profile, profileHash: profile.profileHash };
+  await store.save({ checkpointId: 'delegated', kind: 'delegation', runId: parent.runId, agentId: 'parent', approvalId: 'ap', decisionId: 'd', evidenceId: 'e', toolName: 'agent.delegate', argumentsHash: 'hash', status: 'approved', resumePayload: { kind: 'delegation', parent, child, lineage: { rootAgentId: 'parent', rootRunId: parent.runId, delegationDepth: 1 }, runId: 'child-run' } });
+  const close = store.markResumed.bind(store); let failed = false;
+  store.markResumed = async (...args) => { if (!failed) { failed = true; throw new Error('close failed'); } return close(...args); };
+  const input = { checkpointId: 'delegated', approvalId: 'ap', workloadToken: 'parent-token', childWorkloadToken: 'child-token' };
+  await assert.rejects(runner.resumeDelegation(input));
+  assert.equal(payments, 0);
+  assert.equal((await store.get('delegated')).status, 'resumed');
+  await assert.rejects(runner.resumeDelegation(input));
+  assert.equal(payments, 0);
+});
+
+test('expired approvals release sessions on inbox list and get, excluding parent delegation sessions', async () => {
+  const store = new InMemoryCheckpointStore(); const released = [];
+  const runtime = { dispatcher: { releaseRun: id => released.push(id) } };
+  const inbox = new ApprovalInbox({ checkpointStore: store, runtime, approvalAdapter: {} });
+  for (const [id, kind] of [['listed', 'tool'], ['delegation', 'delegation'], ['opened', 'tool']]) await store.save({ checkpointId: id, kind, runId: id, status: 'pending', expiresAt: new Date(0).toISOString() });
+  assert.equal((await inbox.get('opened')).status, 'expired');
+  assert.deepEqual(await inbox.list(), []);
+  assert.deepEqual(released.sort(), ['listed', 'opened']);
+});
+
+test('denying a delegation leaves its parent session intact', async () => {
+  const store = new InMemoryCheckpointStore(); const released = [];
+  await store.save({ checkpointId: 'd', kind: 'delegation', runId: 'parent', toolName: 'agent.delegate', status: 'pending', approvalId: 'a' });
+  const inbox = new ApprovalInbox({ checkpointStore: store, runtime: { dispatcher: { releaseRun: id => released.push(id) } }, approvalAdapter: { decide: async request => ({ ...request, accepted: true }) } });
+  await inbox.decide('d', { decision: 'deny' }, { name: 'Pat' });
+  assert.deepEqual(released, []);
+});
+
+test('failed approved child after its parent ends cannot retry beyond the reserved budget', async t => {
+  const url = await listen(t, async (req, res) => { await read(req); json(res, { error: 'outage' }, 500); });
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
+  const parent = { agentId: 'parent', useCase: 'research', runId: 'gone', sessionId: 's', purpose: 'research', subject: 's' };
+  const child = { agentId: 'child', maxSteps: 3, allowedTools: [], messages: [], model: 'm', sandboxProfile: profile, profileHash: profile.profileHash };
+  await store.save({ checkpointId: 'budget', kind: 'delegation', runId: 'gone', agentId: 'parent', approvalId: 'ap', decisionId: 'd', evidenceId: 'e', toolName: 'agent.delegate', argumentsHash: 'hash', status: 'approved', resumePayload: { kind: 'delegation', parent, child, lineage: { rootAgentId: 'parent', rootRunId: 'gone', delegationDepth: 1 }, runId: 'child-run' } });
+  const input = { checkpointId: 'budget', approvalId: 'ap', workloadToken: 'parent-token', childWorkloadToken: 'child-token' };
+  await assert.rejects(runner.resumeDelegation(input));
+  assert.equal((await store.get('budget')).status, 'resumed');
+  await assert.rejects(runner.resumeDelegation(input));
+});
+
+test('recovering an interrupted delegation does not reopen its child budget', async () => {
+  const store = new InMemoryCheckpointStore();
+  await store.save({ checkpointId: 'interrupted', kind: 'delegation', status: 'approved', resumePayload: { reservedSteps: 3 } });
+  await store.claimResuming('interrupted');
+  assert.equal((await store.recoverResuming('interrupted', 0)).status, 'resumed');
+});
+
+test('denying an approved delegation refunds its live parent reservation', async () => {
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: 'http://localhost' });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 6 }, gateway: new KognitaGatewayClient({ gatewayUrl: 'http://localhost' }), dispatcher });
+  const handle = runtime.registerRun({ context: { runId: 'live', agentId: 'parent' }, maxSteps: 6, steps: 1 });
+  handle.reserveSteps(3); assert.equal(handle.remainingSteps, 2);
+  const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store });
+  await store.save({ checkpointId: 'deny-refund', kind: 'delegation', runId: 'live', toolName: 'agent.delegate', status: 'pending', approvalId: 'a', resumePayload: { kind: 'delegation', reservedSteps: 3 } });
+  const inbox = new ApprovalInbox({ checkpointStore: store, runtime, delegationRunner: runner, approvalAdapter: { decide: async request => ({ ...request, accepted: true }) } });
+  await inbox.decide('deny-refund', { decision: 'deny' }, { name: 'Pat' });
+  assert.equal(handle.remainingSteps, 5);
+});
+
+test('resuming a locally expired delegation does not release the parent session', async () => {
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: 'http://localhost' }); const released = [];
+  dispatcher.releaseRun = id => released.push(id);
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: 'http://localhost' }), dispatcher, checkpointStore: store });
+  await store.save({ checkpointId: 'expired-delegation', kind: 'delegation', toolName: 'agent.delegate', runId: 'parent-run', status: 'pending', expiresAt: new Date(0).toISOString() });
+  await assert.rejects(runtime.resumeFromCheckpoint('expired-delegation', 'proof'), /expired/);
+  assert.deepEqual(released, []);
+});

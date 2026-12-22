@@ -164,7 +164,9 @@ test('terminal verification closes checkpoints while outages and mismatches rema
       mode = status; const store = new InMemoryCheckpointStore(); const app = runtime(server.url, store);
       const suspended = await app.run({ model: 'm', messages: [], runId: 'run' }); const id = suspended.checkpoint.checkpointId;
       assert.equal((await store.get(id)).approvalId, '42'); assert.equal((await store.findByApprovalId(42)).checkpointId, id);
+      const released = []; app.dispatcher.releaseRun = runId => released.push(runId);
       await assert.rejects(app.resumeFromCheckpoint(id, 'proof'));
+      assert.deepEqual(released, ['outage', 'mismatch'].includes(status) ? [] : ['run']);
       const record = await store.get(id); assert.equal(record.status, ['outage', 'mismatch'].includes(status) ? 'pending' : status);
       if (record.status !== 'pending') { assert.equal('toolArgs' in record, false); assert.equal('resumePayload' in record, false); }
     }

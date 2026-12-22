@@ -120,6 +120,7 @@ export class GovernedRuntime {
     if (!record || !['pending', 'approved'].includes(record.status)) throw new Error('Checkpoint is not pending');
     if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) {
       await this.checkpointStore.markClosed(checkpointId, 'expired', {});
+      if (record.kind !== 'delegation' && record.toolName !== 'agent.delegate') this.dispatcher.releaseRun?.(record.runId);
       throw new Error('Checkpoint expired');
     }
     if (record.agentId !== this.manifest.agentId || record.resumePayload?.state?.context?.useCase !== this.manifest.useCase || record.resumePayload?.checkpointId !== checkpointId) throw new Error('Checkpoint does not match agent or use case');
@@ -173,6 +174,7 @@ export class GovernedRuntime {
     } catch (error) { this.emit('RUN_ERROR', { runId: state.context.runId, message: error.message, ...errorRefs(error) }); throw error; } finally { this.#finishRun(state, state.context.runId); }
   }
   async suspend(state, toolCall, remainingCalls, result) {
+    await this.suspensionGuards?.get(state.context.runId)?.();
     const { updateReferences: _updateReferences, ...serializableState } = state;
     const savedState = structuredClone(serializableState); delete savedState.context.workloadToken;
     const normalizedArgs = boundArguments(this.dispatcher, toolCall.function.name, JSON.parse(toolCall.function.arguments), state.context);

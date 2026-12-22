@@ -64,7 +64,7 @@ export class DelegationRunner {
     if (!this.checkpointStore) throw new Error('Checkpoint store required');
     const record = await this.checkpointStore.get(checkpointId);
     if (!record || record.kind !== 'delegation' || !['pending', 'approved'].includes(record.status)) throw new Error('Checkpoint is not pending');
-    if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { await this.checkpointStore.markClosed(checkpointId, 'expired', {}); throw new Error('Checkpoint expired'); }
+    if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { await this.checkpointStore.markClosed(checkpointId, 'expired', {}); this.releaseReservation(record); throw new Error('Checkpoint expired'); }
     if (!approvalId || String(approvalId) !== String(record.approvalId)) throw new Error('Approval ID mismatch');
     const { parent, child, lineage, runId } = record.resumePayload ?? record;
     if ((parent.agentId !== this.runtime.manifest.agentId && lineage?.rootAgentId !== this.runtime.manifest.agentId) || parent.useCase !== this.runtime.manifest.useCase) throw new Error('Checkpoint does not match runtime');
@@ -74,14 +74,14 @@ export class DelegationRunner {
     const restricted = this.restrictedDispatcher(child);
     const context = { runId: parent.runId, sessionId: parent.sessionId, agentId: parent.agentId, purpose: parent.purpose, subject: parent.subject, workloadToken };
     const verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: record.argumentsHash }, context);
-    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); throw new Error(`Approval ${verified.status}`); }
+    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.releaseReservation(record); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true || typeof verified.approver !== 'string' || !verified.approver.trim() || String(verified.approvalId) !== String(record.approvalId) || verified.argumentsHash !== record.argumentsHash) throw new Error('Kognita did not verify the approval');
     const refs = { decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, approvalId: record.approvalId, outcome: 'ALLOW' };
     await this.checkpointStore.claimResuming(checkpointId);
     let closed = false; let settled = false;
     const close = async () => { if (closed) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: refs.decisionId, evidenceId: refs.evidenceId }); closed = true; };
     try { const result = await this.execute(parent, child, lineage, runId, refs, credential, workloadToken, restricted, close); settled = true; if (!closed) await close(); return result; }
-    catch (error) { if (!closed && !settled) await this.checkpointStore.releaseResuming(checkpointId); throw error; }
+    catch (error) { if (!closed && !settled) { if (error.delegationRetryUnsafe) await close(); else await this.checkpointStore.releaseResuming(checkpointId); } throw error; }
   }
   restrictedDispatcher(child) {
     const source = this.runtime;
@@ -135,7 +135,7 @@ export class DelegationRunner {
   }
   async execute(parent, child, lineage, runId, refs, credential, parentCredential, restricted, beforeTool) {
     const runtime = this.childRuntime(child, restricted);
-    if (beforeTool) runtime.toolGuards = new Map([[runId, beforeTool]]);
+    if (beforeTool) { runtime.toolGuards = new Map([[runId, beforeTool]]); runtime.suspensionGuards = new Map([[runId, beforeTool]]); }
     let settled = false;
     try {
       const result = await runtime.run({ messages: child.messages, model: child.model, tools: child.tools, skill: child.skill, runId, sessionId: randomUUID(), workloadToken: credential, lineage, rootRunId: lineage.rootRunId, delegationDepth: lineage.delegationDepth, purpose: parent.purpose, subject: parent.subject, principalId: parent.principalId, location: parent.location, allowedTools: child.allowedTools, scopes: child.scopes, entitlements: child.entitlements, permissions: child.permissions, maxSteps: child.maxSteps, profileHash: child.profileHash, sandboxProfile: child.sandboxProfile, decisionId: refs.decisionId, evidenceId: refs.evidenceId });
@@ -144,9 +144,22 @@ export class DelegationRunner {
       const output = result.status === 'suspended' ? { status: 'suspended', checkpointId: result.checkpoint?.checkpointId ?? result.checkpointId, approvalId: result.checkpoint?.pending?.approvalId ?? result.approvalId, decisionId: result.decisionId, evidenceId: result.evidenceId, expiresAt: result.checkpoint?.pending?.expiresAt ?? result.expiresAt, runId, lineage, result } : { status: 'delegated', runId, lineage, ...refs, result };
       return scrub(scrub(output, credential), parentCredential);
     } catch (error) {
-      if (!settled) this.#settleReservation(parent.runId, child.maxSteps, runtime.lastRunRemaining ?? child.maxSteps);
+      if (!settled && beforeTool) {
+        const used = Math.max(0, child.maxSteps - (runtime.lastRunRemaining ?? child.maxSteps));
+        if (used) {
+          const handle = this.getActiveRunHandle(parent.runId);
+          try { if (!handle) throw new Error('Parent is no longer active'); handle.reserveSteps(used); handle.noteReservedUse(used); }
+          catch { error.delegationRetryUnsafe = true; }
+        }
+      } else if (!settled) this.#settleReservation(parent.runId, child.maxSteps, runtime.lastRunRemaining ?? child.maxSteps);
       throw error;
     } finally { this.#releaseRuntime(runtime); }
+  }
+  releaseReservation(record) {
+    const payload = record?.resumePayload;
+    if (record?.kind !== 'delegation' || !payload?.reservedSteps) return;
+    const handle = this.getActiveRunHandle(record.runId);
+    try { handle?.releaseSteps(payload.reservedSteps); } catch { /* reservation is no longer owned by this run */ }
   }
   #settleReservation(parentRunId, reserved, remaining) {
     const parentHandle = this.getActiveRunHandle(parentRunId);

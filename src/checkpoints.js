@@ -15,8 +15,8 @@ export class InMemoryCheckpointStore {
   async save(checkpoint) { if (!checkpoint?.checkpointId || this.items[checkpoint.checkpointId]) throw new Error('Invalid or duplicate checkpoint'); this.items[checkpoint.checkpointId] = copy(checkpoint); return copy(checkpoint); }
   async get(id) { return copy(this.items[id] ?? null); }
   async findByApprovalId(id) { const matches = Object.values(this.items).filter(item => String(item.approvalId) === String(id)); return copy(matches.find(item => ['pending', 'approved', 'resuming'].includes(item.status)) ?? matches[0] ?? null); }
-  async listPending(filter = {}) { for (const item of Object.values(this.items)) if (['pending', 'approved'].includes(item.status) && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) transition(this.items, item.checkpointId, 'expired', {}); return copy(Object.values(this.items).filter(item => ['pending', 'approved'].includes(item.status) && Object.entries(filter).every(([key, value]) => item[key] === value))); }
-  async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
+  async listPending(filter = {}, onExpire) { for (const item of Object.values(this.items)) if (['pending', 'approved'].includes(item.status) && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) { const expired = copy(item); transition(this.items, item.checkpointId, 'expired', {}); onExpire?.(expired); } return copy(Object.values(this.items).filter(item => ['pending', 'approved'].includes(item.status) && Object.entries(filter).every(([key, value]) => item[key] === value))); }
+  async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); if (item.kind === 'delegation') return transition(this.items, id, 'resumed', {}); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async releaseResuming(id) { const item = this.items[id]; if (!item || item.status !== 'resuming') throw new Error('Checkpoint state conflict'); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async markApproved(id, resolution) { return transition(this.items, id, 'approved', resolution); }
   async claimResuming(id) { return transition(this.items, id, 'resuming', this.items[id]?.resolution ?? {}); }
@@ -44,7 +44,7 @@ export class FileCheckpointStore {
   save(value) { return this.locked(s => s.save(value), true); }
   get(id) { return this.locked(s => s.get(id)); }
   findByApprovalId(id) { return this.locked(s => s.findByApprovalId(id)); }
-  listPending(filter) { return this.locked(s => s.listPending(filter), true); }
+  listPending(filter, onExpire) { return this.locked(s => s.listPending(filter, onExpire), true); }
   recoverResuming(id, staleMs) { return this.locked(s => s.recoverResuming(id, staleMs), true); }
   releaseResuming(id) { return this.locked(s => s.releaseResuming(id), true); }
   markApproved(id, resolution) { return this.locked(s => s.markApproved(id, resolution), true); }
