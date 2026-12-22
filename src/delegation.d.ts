@@ -1,0 +1,6 @@
+import type { GovernedToolDispatcher, DecisionReferences } from './dispatcher.js';
+export interface Lineage { readonly parentRunId: string; readonly parentSessionId: string; readonly parentAgentId: string; readonly parentDecisionId: string; readonly parentEvidenceId: string; readonly delegationDepth: number; readonly rootRunId: string }
+export interface Authority { agentId: string; allowedTools: string[]; scopes: string[]; entitlements: string[]; permissions: string[]; purpose: string; subject: string; profileHash: string; sandboxProfile: import('./sandbox.js').EnvironmentProfile }
+export interface DelegationParent extends Authority { runId: string; sessionId: string; decisionId: string; evidenceId: string; remainingSteps: number; delegationDepth?: number; rootRunId?: string }
+export interface DelegationChild extends Authority { maxSteps: number; [key: string]: unknown }
+export declare class DelegationRunner { constructor(config: { dispatcher: GovernedToolDispatcher; runtime: import('./runtime.js').GovernedRuntime; maxDelegationDepth?: number; hardStepCeiling?: number }); delegate(input: { parent: DelegationParent; child: DelegationChild; workloadToken?: string; tokenExpiresAt?: string }): Promise<({ status: 'delegated'; runId: string; result: unknown } | { status: 'blocked' | 'suspended' }) & DecisionReferences & { lineage: Lineage }> }

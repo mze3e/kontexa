@@ -39,3 +39,9 @@ These controls do not provide OS isolation: an allowed executable can access res
 ## Kognos connection
 
 `registerKognosTools(dispatcher, { proxyUrl, profile })` registers the Firm Brain tools `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. The proxy URL must be allowed by the environment profile. Calls require a workload credential and purpose, and pass through the dispatcher decision before the MCP proxy. `KognosClient` provides governed calls and `proposeMemory` for proposal-only memory write-back. Tool results include citations returned by the service; an empty citation list means none were returned. Configure Kognita to enforce the caller's entitlements and purpose.
+
+## Skills, routines and delegation
+
+`SkillRegistry` registers pinned semver manifests with a canonical SHA-256 hash. Activation checks the tool and permission requirements and asks Kognita for a decision. Bind the resulting tool allowlist to the runtime using `allowedTools`. `RoutineRegistry` accepts interval schedules and named events with simple payload schemas; `RoutineRunner` gates each firing through Kognita and deduplicates it in memory. Persist deduplication externally when multiple processes or restarts must share it.
+
+`DelegationRunner` checks the child's tools, entitlements, scopes, permissions, purpose, subject, profile hash, depth and step budget against the parent before asking Kognita. Pass the resulting lineage, tool allowlist and step cap to the child runtime. The caller must supply trusted parent authority and a child runner configured with the matching sandbox profile. Workload tokens are supplied per call and sent to the decision endpoint in the authorization header.

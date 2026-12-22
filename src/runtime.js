@@ -5,22 +5,36 @@ import { argumentsHash, GovernedToolDispatcher } from './dispatcher.js';
 import { KognitaGatewayClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
+import { SkillRegistry } from './skills.js';
+import { scrub } from './step5-common.js';
 const durableResume = Symbol('durableResume');
 export class GovernedRuntime {
   constructor(config) {
     rejectCredentials(Object.fromEntries(Object.entries(config ?? {}).filter(([key]) => !['gateway', 'dispatcher', 'events', 'hooks', 'checkpointStore', 'approvalAdapter'].includes(key))));
     validateManifest(config?.manifest);
     if (!(config.gateway instanceof KognitaGatewayClient) || !(config.dispatcher instanceof GovernedToolDispatcher)) throw new TypeError('Kognita gateway and dispatcher are required');
-    this.manifest = { ...config.manifest }; this.gateway = config.gateway; this.dispatcher = config.dispatcher;
+    this.skillRegistry = config.skillRegistry; this.manifest = { ...config.manifest }; this.gateway = config.gateway; this.dispatcher = config.dispatcher;
     this.checkpointStore = config.checkpointStore; this.approvalAdapter = config.approvalAdapter ?? new GatewayApprovalAdapter(this.gateway);
     this.events = config.events ?? new EventStream();
     if (config.hooks?.onEvent) this.events.subscribe(config.hooks.onEvent);
   }
-  emit(type, fields) { const event = createEvent(type, fields); this.events.emit(event); return event; }
-  async run({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId } = {}) {
+  emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const event = createEvent(type, scrub(lineage ? { ...fields, lineage } : fields, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
+  async run({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, profileHash } = {}) {
     if (!Array.isArray(messages) || typeof model !== 'string' || !model) throw new TypeError('Messages and model are required');
-    const state = { messages: structuredClone(messages), model, ...(tools === undefined ? {} : { tools: structuredClone(tools) }), context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, ...(workloadToken ? { workloadToken } : {}), ...(purpose ? { purpose } : {}), ...(subject ? { subject } : {}), ...(location ? { location } : {}), ...(principalId ? { principalId } : {}) }, steps: 0 };
-    this.emit('RUN_STARTED', { runId, sessionId });
+    if (maxSteps !== undefined && (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > this.manifest.stepCap)) throw new TypeError('Invalid run step cap');
+    if (allowedTools !== undefined && (!Array.isArray(allowedTools) || allowedTools.some(x => typeof x !== 'string'))) throw new TypeError('Invalid allowed tools');
+    if (skill) {
+      if (!(this.skillRegistry instanceof SkillRegistry)) throw new Error('Skill registry required');
+      const activated = await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, workloadToken, purpose, subject, scopes, entitlements }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher });
+      if (activated.status !== 'activated') throw new Error('Skill activation not allowed');
+      allowedTools = activated.skill.declaredTools.filter(name => this.dispatcher.handlers.has(name) && (!allowedTools || allowedTools.includes(name)));
+      scopes = activated.skill.declaredPermissions.scopes; entitlements = activated.skill.declaredPermissions.entitlements;
+    }
+    if (allowedTools) { const allowed = new Set(allowedTools.filter(name => this.dispatcher.handlers.has(name))); allowedTools = [...allowed]; if (tools !== undefined) tools = tools.filter(tool => allowed.has(tool?.function?.name)); }
+    const state = { maxSteps: maxSteps ?? this.manifest.stepCap, allowedTools: allowedTools === undefined ? undefined : [...allowedTools], messages: structuredClone(messages), model, ...(tools === undefined ? {} : { tools: structuredClone(tools) }), context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, ...(workloadToken ? { workloadToken } : {}), ...(purpose ? { purpose } : {}), ...(subject ? { subject } : {}), ...(location ? { location } : {}), ...(principalId ? { principalId } : {}), ...(profileHash ? { profileHash } : {}), ...(lineage ? { lineage: Object.freeze(structuredClone(lineage)) } : {}), ...(scopes ? { scopes: [...scopes] } : {}), ...(entitlements ? { entitlements: [...entitlements] } : {}) }, steps: 0 };
+    if (workloadToken) { this.credentials ??= new Map(); this.credentials.set(runId, workloadToken); }
+    if (lineage) { this.lineages ??= new Map(); this.lineages.set(runId, state.context.lineage); }
+    this.emit('RUN_STARTED', { runId, sessionId, ...(lineage ? { lineage: state.context.lineage } : {}) });
     return this.loop(state);
   }
   async resumeFromCheckpoint(checkpointId, approvalTokenOrVerification, options = {}) {
@@ -82,6 +96,7 @@ export class GovernedRuntime {
   }
   async tool(state, call, approval, beforeHandler, afterHandler) {
     if (!call?.id || !call.function?.name || typeof call.function.arguments !== 'string') throw new Error('Invalid tool call');
+    if (state.allowedTools && !state.allowedTools.includes(call.function.name)) throw new Error('Tool outside run allowlist');
     let args; try { args = JSON.parse(call.function.arguments); } catch { const result = { status: 'executed', failed: true, result: { error: 'Invalid tool arguments' } }; this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, error: result.result }); state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result) }); return result; }
     let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler, onDecision: refs => {
       this.emit('TOOL_CALL_START', { runId: state.context.runId, toolCallId: call.id, toolName: call.function.name, ...refs });
@@ -96,7 +111,7 @@ export class GovernedRuntime {
   }
   async loop(state) {
     try {
-      while (state.steps < this.manifest.stepCap) {
+      while (state.steps < (state.maxSteps ?? this.manifest.stepCap)) {
         state.steps++;
         const response = await this.gateway.complete({ model: state.model, messages: state.messages, ...(state.tools === undefined ? {} : { tools: state.tools }) }, state.context);
         const refs = { ...references(response), evolveBoundary: 'Always do' };

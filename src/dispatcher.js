@@ -22,9 +22,10 @@ export class GovernedToolDispatcher {
   register(name, handler, profileHash, validate) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); if (this.handlers.has(name)) throw new Error('Duplicate tool registration'); this.handlers.set(name, { handler, profileHash, validate }); }
   async dispatch({ toolName, args, context, approval, onDecision, beforeHandler }) {
     if (typeof toolName !== 'string' || !toolName || !context?.agentId || !context?.runId) throw new GovernedToolError('Tool and run identity are required');
-    const keys = ['runId', 'sessionId', 'agentId', 'useCase', 'workloadToken', 'purpose', 'subject', 'location', 'principalId'];
+    const keys = ['runId', 'sessionId', 'agentId', 'useCase', 'workloadToken', 'purpose', 'subject', 'location', 'principalId', 'lineage', 'scopes', 'entitlements', 'profileHash'];
     const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
     try { context = freeze(structuredClone(Object.fromEntries(keys.filter(key => Object.hasOwn(context, key)).map(key => [key, context[key]])))); this.handlers.get(toolName)?.validate?.(args, context); } catch { throw new GovernedToolError('Invalid tool arguments or context', { validationFailed: true }); }
+    if (context.profileHash && this.handlers.get(toolName)?.profileHash !== context.profileHash) throw new GovernedToolError('Tool sandbox profile mismatch');
     let hash;
     try { args = structuredClone(args); hash = argumentsHash(args); freeze(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { validationFailed: true }); }
     const profileHash = this.handlers.get(toolName)?.profileHash;
