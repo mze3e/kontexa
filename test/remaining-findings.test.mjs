@@ -59,3 +59,25 @@ test('finding 8: resumed execution can finish after expiry and an expired checkp
   const expired = await fixture('file_write', { path: 'never.txt', content: 'x' }, { expiresAt: new Date(Date.now() + 100).toISOString() });
   try { const id = (await expired.app.run({ model: 'm', messages: [] })).checkpoint.checkpointId; await new Promise(r => setTimeout(r, 120)); await assert.rejects(expired.app.resumeFromCheckpoint(id, 'proof'), /expired/); await absent(join(expired.dir, 'never.txt')); } finally { await expired.close(); }
 });
+
+test('approval HTTP reports resume failure and keeps approved checkpoint retryable', async () => {
+  const f = await fixture('file_write', { path: 'x', content: 'ok' }); let ui;
+  try { const id = (await f.app.run({ model: 'm', messages: [] })).checkpoint.checkpointId; let attempts = 0;
+    const options = { checkpointStore: f.store, gateway: f.gateway, authenticate: () => ({ name: 'person' }), resume: async () => { if (++attempts === 1) throw new Error('resume failed'); return { status: 'finished' }; } }; ui = await server(createApprovalInboxHandler(options)); options.origin = ui.url;
+    const page = await fetch(`${ui.url}/approvals/ui`); const cookie = page.headers.get('set-cookie').split(';')[0]; const token = cookie.split('=')[1]; const send = () => fetch(`${ui.url}/approvals/${id}/decision`, { method: 'POST', headers: { 'content-type': 'application/json', origin: ui.url, cookie, 'x-csrf-token': token }, body: JSON.stringify({ decision: 'approve' }) });
+    const failed = await send(); assert.equal(failed.status, 503); const failure = await failed.json(); assert.equal(failure.runOutcome, 'error'); assert.equal(failure.accepted, false); assert.equal((await f.store.get(id)).status, 'approved'); assert.equal((await (await fetch(`${ui.url}/approvals`)).json())[0].checkpointId, id);
+    const retry = await send(); assert.equal(retry.status, 200); assert.equal((await retry.json()).runOutcome, 'resumed'); assert.equal(f.requests.filter(r => r.decision === 'approve').length, 1);
+  } finally { if (ui) await ui.close(); await f.close(); }
+});
+
+test('file write approval preview preserves length and redacts event and card', async () => {
+  for (const length of [400, 9000]) { const content = `${'ordinary text '.repeat(Math.ceil(length / 14))}\npassword=hidden-value`; const f = await fixture('file_write', { path: 'file', content });
+    try { const id = (await f.app.run({ model: 'm', messages: [] })).checkpoint.checkpointId; const preview = (await f.store.get(id)).redactedArguments; assert.equal(preview.contentBytes, Buffer.byteLength(content)); assert.equal(preview.truncated, length > 8192); if (length < 8192) assert.ok(preview.contentPreview.length > 200); assert.doesNotMatch(JSON.stringify(preview), /hidden-value/); assert.doesNotMatch(JSON.stringify(f.observed.find(e => e.type === 'TOOL_CALL_ARGS')), /hidden-value/); } finally { await f.close(); }
+  }
+});
+
+test('credential environment names are rejected', async () => {
+  const { createEnvironmentProfile } = await import('../src/index.js'); for (const name of ['TOKEN', 'PASSWORD', 'PGPASSWORD', 'GITHUB_PAT', 'DATABASE_URL']) assert.throws(() => createEnvironmentProfile({ workspaceRoot: process.cwd(), allowedEnv: [name] }), /Invalid environment profile/);
+});
+
+test('README specifies exact hosts and explicit wildcard subdomains', async () => { const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8'); assert.doesNotMatch(readme, /host entries also allow subdomains/i); assert.match(readme, /host entries match exactly/); });

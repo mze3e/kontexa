@@ -1,4 +1,4 @@
-export function isSecretRef(value) { return typeof value === 'string' && /^secret:\/\/[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value); }
+export function isSecretRef(value) { return typeof value === 'string' && /^secret:\/\/[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value) && !/(?:^|[\/._-])(?:TOKEN|PASSWORD|PGPASSWORD|GITHUB_PAT|DATABASE_URL|API_KEY|SECRET|PRIVATE_KEY)(?:$|[\/._-])/i.test(value.slice(9)); }
 export async function resolveSecret(ref, resolver, context) {
   if (!isSecretRef(ref)) throw new TypeError('A secret reference is required');
   if (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) throw new Error('Workload credential required');

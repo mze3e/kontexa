@@ -1,7 +1,7 @@
 import type { Outcome, Boundary } from './evolve.js';
 import type { RunContext } from './gateway.js';
 export interface DecisionReferences { decisionId: string; evidenceId: string; citations: string[]; outcome: Outcome; evolveBoundary: Boundary }
-export interface SuspendToken { decisionId: string; evidenceId: string; agentId: string; runId: string; toolName: string; argumentsHash: string; requestedAt: string; approvalId?: string; expiresAt?: string }
+export interface SuspendToken { decisionId: string; evidenceId: string; agentId: string; runId: string; toolName: string; argumentsHash: string; requestedAt: string; profileHash?: string; approvalId?: string; expiresAt?: string }
 export interface ApprovalDecision { decisionId: string; evidenceId: string; [key: string]: unknown }
 export type ToolResult = ({ status: 'suspended'; checkpoint: SuspendToken } | { status: 'executed'; result: unknown }) & DecisionReferences;
 export declare class GovernedToolError extends Error { constructor(message: string, details?: Record<string, unknown>); decisionId?: string; evidenceId?: string; citations?: string[]; outcome?: Outcome; evolveBoundary?: Boundary }
@@ -9,6 +9,6 @@ export declare function argumentsHash(args: unknown): string;
 export declare class GovernedToolDispatcher {
   constructor(config: { proxyUrl: string; timeoutMs?: number });
   url: string; timeoutMs: number;
-  register(name: string, handler: (args: unknown, context: RunContext) => unknown | Promise<unknown>): void;
+  register(name: string, handler: (args: unknown, context: RunContext) => unknown | Promise<unknown>, profileHash?: string, validate?: (args: unknown, context: RunContext) => void): void;
   dispatch(input: { toolName: string; args: unknown; context: RunContext; approval?: ApprovalDecision; beforeHandler?: () => void | Promise<void>; onDecision?: (refs: DecisionReferences) => void }): Promise<ToolResult>;
 }

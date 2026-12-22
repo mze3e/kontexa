@@ -21,3 +21,5 @@ export * from './approvals.js';
 export * from './sandbox.js';
 export * from './secrets.js';
 export * from './tools.js';
+
+export * from './kognos.js';

@@ -59,14 +59,14 @@ export class ApprovalInbox {
     if (!decision || !['approve', 'deny'].includes(decision.decision)) throw new TypeError('Invalid decision');
     const record = await this.checkpointStore.get(id);
     if (!record) { const error = new Error('Checkpoint not found'); error.statusCode = 404; throw error; }
-    if (record.status !== 'pending') { const error = new Error('Checkpoint is not pending'); error.statusCode = 409; throw error; }
+    if (record.status !== 'pending' && !(record.status === 'approved' && decision.decision === 'approve')) { const error = new Error('Checkpoint is not pending'); error.statusCode = 409; throw error; }
     if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { await this.checkpointStore.markClosed(id, 'expired', {}); throw new Error('Checkpoint expired'); }
     if (decision.decision === 'approve' && typeof this.resume !== 'function') { const error = new Error('Server-side resume is not configured'); error.statusCode = 503; throw error; }
-    const result = await this.approvalAdapter.decide({ approvalId: record.approvalId, decision: decision.decision, approver: identity.name, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: record.argumentsHash ?? record.resumePayload.pending.argumentsHash }, record.resumePayload.state.context, identity.credential);
+    const result = record.status === 'approved' ? record.resolution : await this.approvalAdapter.decide({ approvalId: record.approvalId, decision: decision.decision, approver: identity.name, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: record.argumentsHash ?? record.resumePayload.pending.argumentsHash }, record.resumePayload.state.context, identity.credential);
     if (decision.decision === 'deny') await this.checkpointStore.markClosed(id, 'denied', { decisionId: result.decisionId, evidenceId: result.evidenceId });
     else {
-      await this.checkpointStore.markApproved(id, { decisionId: result.decisionId, evidenceId: result.evidenceId });
-      try { const run = await this.resume(id, result); return { ...result, approvalOutcome: 'approved', runOutcome: 'resumed', run }; } catch { return { ...result, approvalOutcome: 'approved', runOutcome: 'error' }; }
+      if (record.status === 'pending') await this.checkpointStore.markApproved(id, Object.fromEntries(['approvalId', 'decision', 'accepted', 'decisionId', 'evidenceId', 'runId', 'agentId', 'toolName', 'argumentsHash'].filter(key => result[key] !== undefined).map(key => [key, result[key]])));
+      try { const run = await this.resume(id, result); return { ...result, approvalOutcome: 'approved', runOutcome: 'resumed', run }; } catch { const current = await this.checkpointStore.get(id); return { ...result, approvalOutcome: 'approved', runOutcome: 'error', retryable: current?.status === 'approved' || current?.status === 'pending' }; }
     }
     return result;
   }
@@ -103,7 +103,7 @@ export function createApprovalInboxHandler(options) {
         const [nonce, signature] = token.split('.'); if (!timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(sign(nonce, identity.name), 'hex'))) return send(403, { error: 'Invalid CSRF token' });
         const chunks = []; let size = 0; for await (const chunk of req) { size += chunk.length; if (size > 65536) return send(413, { error: 'Request too large' }); chunks.push(chunk); }
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')); if (!body || Array.isArray(body) || typeof body !== 'object' || Object.keys(body).some(key => !['decision', 'approver'].includes(key))) return send(400, { error: 'Invalid fields' });
-        await inbox.decide(id, body, identity); return send(200, { accepted: true, decision: body.decision, checkpointId: id });
+        const outcome = await inbox.decide(id, body, identity); return send(outcome.runOutcome === 'error' ? 503 : 200, { accepted: outcome.runOutcome !== 'error', decision: body.decision, checkpointId: id, runOutcome: outcome.runOutcome, ...(outcome.runOutcome === 'error' ? { retryable: outcome.retryable === true } : {}) });
       }
       return send(405, { error: 'Method not allowed' });
     } catch (error) { const status = error.statusCode ?? (error.name === 'KognitaGatewayError' ? 502 : error.message === 'Checkpoint state conflict' ? 409 : 400); return send(status, { error: status >= 500 ? 'Approval service unavailable' : error.message }); }

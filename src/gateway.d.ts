@@ -1,4 +1,4 @@
-export interface RunContext { runId?: string; agentId?: string; sessionId?: string; useCase?: string; workloadToken?: string }
+export interface RunContext { runId?: string; agentId?: string; sessionId?: string; useCase?: string; workloadToken?: string; purpose?: string; subject?: string; location?: string; principalId?: string }
 export interface KognitaReferences { decisionId: string; evidenceId: string; citations: string[] }
 export interface ModelMessage { role: string; content?: string | null; tool_calls?: ToolCall[]; [key: string]: unknown }
 export interface ToolCall { id: string; function: { name: string; arguments: string }; type?: string }
