@@ -4,6 +4,7 @@ import type { EventStream, GovernanceReferences } from './agui.js';
 import type { KognitaGatewayClient, ModelMessage, RunContext, ToolCall } from './gateway.js';
 import type { GovernedToolDispatcher, SuspendToken, ApprovalDecision } from './dispatcher.js';
 export interface RuntimeState { messages: ModelMessage[]; model: string; tools?: unknown[]; context: RunContext; steps: number }
+export type { SuspendToken } from './dispatcher.js';
 export interface Checkpoint { pending: SuspendToken; state: RuntimeState; toolCall: ToolCall; remainingCalls: ToolCall[]; checkpointId?: string }
 export type RunResult = ({ status: 'finished'; message: ModelMessage } | { status: 'suspended'; checkpoint: Checkpoint }) & GovernanceReferences;
 export interface ChannelAdapter { handle(input: { messages: ModelMessage[]; model: string; tools?: unknown[]; sessionId?: string; runId?: string }): Promise<RunResult> }

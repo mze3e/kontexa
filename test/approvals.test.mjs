@@ -99,7 +99,7 @@ test('approval response is allowlisted and a later denial conflicts', async () =
   try {
     const ui = await fetch(`${server.url}/approvals/ui`); const cookie = ui.headers.get('set-cookie').split(';')[0]; const token = cookie.split('=')[1];
     const send = decision => fetch(`${server.url}/approvals/id/decision`, { method: 'POST', headers: { 'content-type': 'application/json', origin: server.url, cookie, 'x-csrf-token': token }, body: JSON.stringify({ decision }) });
-    const result = await send('approve'); assert.equal(result.status, 200); assert.deepEqual(await result.json(), { accepted: true, decision: 'approve', checkpointId: 'id' });
+    const result = await send('approve'); assert.equal(result.status, 200); assert.deepEqual(await result.json(), { accepted: true, decision: 'approve', checkpointId: 'id', runOutcome: 'resumed' });
     assert.equal(credential, 'human'); assert.equal(context.workloadToken, 'agent'); assert.deepEqual(resumed, ['id', 'private-proof']); assert.equal((await send('deny')).status, 409);
   } finally { await server.close(); }
 });
@@ -174,7 +174,7 @@ test('terminal verification closes checkpoints while outages and mismatches rema
 test('resume forwards workload identity and supports a second suspension', async () => {
   let completions = 0; const seen = [];
   const server = await serve(async (req, res) => {
-    const body = await jsonBody(req); seen.push([req.url, req.headers['x-kognita-workload-token']]);
+    const body = await jsonBody(req); seen.push([req.url, req.headers['x-kognita-workload-token'] ?? req.headers.authorization?.replace(/^Bearer /, '')]);
     if (req.url === '/v1/chat/completions') return json(res, { governance: refs, choices: [{ message: ++completions === 1 ? { role: 'assistant', tool_calls: [{ id: 'one', function: { name: 'tool', arguments: '{"x":1}' } }, { id: 'two', function: { name: 'tool', arguments: '{"x":2}' } }] } : { role: 'assistant', content: 'done' } }] });
     if (req.url.endsWith('/verify')) return json(res, { ...body, approvalId: 42, approved: true });
     if (!body.approval) return json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 42 });
@@ -189,4 +189,14 @@ test('resume forwards workload identity and supports a second suspension', async
     assert.ok(seen.filter(([path]) => path.endsWith('/verify')).every(([, auth]) => auth === 'temporary'));
     assert.ok(seen.filter(([path], i) => i > 1 && (path === '/v1/decide' || path === '/v1/chat/completions')).every(([, auth]) => auth === 'temporary'));
   } finally { await server.close(); }
+});
+
+test('concurrent stale-lock recovery preserves both checkpoint updates', async t => {
+  const { mkdtemp, mkdir, writeFile, utimes, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os'); const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'kontexa-lock-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'checkpoints.json'); const lock = `${path}.lock`; await mkdir(lock); await writeFile(join(lock, 'owner.json'), JSON.stringify({ pid: 2147483647, nonce: 'old' })); await utimes(lock, new Date(0), new Date(0));
+  const first = new FileCheckpointStore(path, { staleLockMs: 1 }); const second = new FileCheckpointStore(path, { staleLockMs: 1 });
+  await Promise.all([first.save({ checkpointId: 'one', status: 'pending' }), second.save({ checkpointId: 'two', status: 'pending' })]);
+  assert.equal((await first.listPending()).length, 2);
 });

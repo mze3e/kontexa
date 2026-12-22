@@ -22,9 +22,9 @@ test('Firm Brain tools pass through decision and MCP proxy', async t => {
   const client = new KognosClient({ dispatcher, ...options });
   const context = { agentId: 'a', runId: 'r', purpose: 'research', workloadToken: 'credential-value' };
   for (const name of FIRM_BRAIN_TOOLS) {
-    const args = name === 'propose' ? { kind: 'working', payload: { note: 'text' } } : {};
+    const args = ({ propose: { kind: 'working', payload: { note: 'text' } }, get_playbook: { key: 'key' }, resolve_source: { question_class: 'question' }, get_passage: { ref: 'ref' } })[name] ?? {};
     const result = await client.call(name, args, context);
-    assert.equal(result.status, 'executed'); assert.deepEqual(result.result.citations, [{ ref: 'r' }]);
+    assert.equal(result.status, 'executed'); assert.deepEqual(result.result.sourceCitations, [{ ref: 'r' }]);
   }
   assert.equal(calls.length, 18); assert.ok(calls.every(([path], i) => path === (i % 2 ? '/mcp' : '/v1/decide')));
   await assert.rejects(client.call('delete', {}, context));
@@ -43,6 +43,7 @@ async function fixture(t, options = {}) {
       if (options.mcp) return options.mcp(req, res, body);
       return res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: options.result ?? { text: `answer ${context.workloadToken}`, citations: [{ ref: 'source-1' }], provenance: { source: 'document' } } }));
     }
+    if (req.url === '/v1/chat/completions' && options.chatGate && chats > 0) await options.chatGate();
     if (req.url === '/v1/chat/completions') return res.end(JSON.stringify({ governance: refs, choices: [{ message: ++chats === 1 ? { role: 'assistant', tool_calls: [{ id: 'call', function: { name: options.tool ?? 'get_context_pack', arguments: JSON.stringify(options.args ?? { purpose: 'research' }) } }] } : { role: 'assistant', content: 'completed' } }] }));
     if (req.url.endsWith('/verify')) return res.end(JSON.stringify({ ...body, approved: true, approvalId: 'approval' }));
     if (req.url === '/v1/decide') {
@@ -54,7 +55,7 @@ async function fixture(t, options = {}) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
-  const config = { proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: 70, maxOutputBytes: 1024, maxFileBytes: 256 } };
+  const config = { proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: 70, maxOutputBytes: 1024, maxFileBytes: options.maxFileBytes ?? 256 } };
   const definitions = registerKognosTools(dispatcher, config);
   const client = new KognosClient({ dispatcher, ...config });
   return { url, dispatcher, config, definitions, client, requests, events };
@@ -111,7 +112,7 @@ test('runtime propagates Kognos citations and scrubs echoed workload credentials
     const chat = f.requests.filter(r => r.path === '/v1/chat/completions'); assert.equal(chat.length, 2); assert.deepEqual(chat[0].body.tools, f.definitions);
     const toolResult = JSON.parse(chat[1].body.messages.find(m => m.role === 'tool').content);
     const end = f.events.find(e => e.type === 'TOOL_CALL_END');
-    assert.deepEqual(end.citations, toolResult.citations); assert.deepEqual(toolResult.citations, result.citations ? [{ ref: 'source-1' }, { source: 'doc' }, 'doc'] : []);
+    assert.deepEqual(end.citations, ['governance-ref']); assert.deepEqual(end.sourceCitations, toolResult.sourceCitations); assert.deepEqual(toolResult.sourceCitations, result.citations ? [{ ref: 'source-1' }] : []);
     assert.ok(!JSON.stringify(toolResult).includes(context.workloadToken)); assert.ok(!JSON.stringify(f.events).includes(context.workloadToken));
   }
 });
@@ -127,4 +128,88 @@ test('proposal approval suspends with a readable card and resumes with fresh cre
   assert.ok(card.redactedArguments.payloadBytes > 0); assert.equal(card.decisionId, 'decision'); assert.equal(card.evidenceId, 'evidence'); assert.ok(!JSON.stringify(record).includes(context.workloadToken)); assert.ok(!JSON.stringify(f.events).includes(context.workloadToken));
   assert.equal((await runtime.resumeFromCheckpoint(record.checkpointId, 'proof', { workloadToken: context.workloadToken })).status, 'finished');
   assert.equal(f.requests.filter(r => r.path === '/mcp').length, 1); assert.ok(!JSON.stringify(f.events).includes(context.workloadToken));
+});
+
+test('strict validation, purpose binding and transport metadata', async t => {
+  const f = await fixture(t, { mcp: (_req, res, body) => { res.setHeader('content-type', 'text/event-stream'); res.end(`data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({ citations: ['source-ref'], source: 'email' }) }] } })}\n\n`); } });
+  const invalid = { whoami: { extra: true }, get_truth_map: { extra: true }, health: { extra: true }, get_context_pack: { purpose: 'other' }, get_playbook: {}, resolve_source: {}, get_passage: {}, list_signals_since: { limit: -1 }, propose: { kind: 'wrong', payload: {} } };
+  for (const [name, args] of Object.entries(invalid)) await assert.rejects(f.client.call(name, args, context));
+  assert.equal(f.requests.length, 0);
+  const response = await f.client.call('get_context_pack', {}, context);
+  assert.deepEqual(response.result.sourceCitations, ['source-ref']);
+  const decision = f.requests.find(r => r.path === '/v1/decide'); const mcp = f.requests.find(r => r.path === '/mcp');
+  assert.equal(decision.body.workloadToken, undefined); assert.equal(mcp.body.params._meta.workloadToken, undefined);
+  assert.equal(mcp.body.params.arguments.purpose, context.purpose); assert.equal(mcp.body.params._meta.decisionId, 'decision'); assert.equal(mcp.body.params._meta.argumentsHash, decision.body.argumentsHash);
+  assert.match(mcp.headers.accept, /text\/event-stream/); assert.equal(mcp.headers['mcp-protocol-version'], '2025-03-26'); assert.equal(mcp.headers.authorization, `Bearer ${context.workloadToken}`);
+  assert.throws(() => new KognosClient({ ...f.config, dispatcher: f.dispatcher, proxyUrl: `${f.url}/mcp?key=x` }));
+  assert.throws(() => new KognosClient({ ...f.config, dispatcher: f.dispatcher, proxyUrl: `${f.url}/mcp#fragment` }));
+});
+
+test('proxy governance denials are not handler failures', async t => {
+  const f = await fixture(t, { mcp: (_req, res, body) => res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { data: { outcome: 'DENY' } } })) });
+  await assert.rejects(f.client.call('health', {}, context), error => error.outcome === 'DENY' && error.evolveBoundary === 'Never do');
+});
+
+test('proxy can require human approval', async t => {
+  const f = await fixture(t, { mcp: (_req, res, body) => res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { outcome: 'HUMAN_APPROVAL', approvalId: 'proxy-approval' } })) });
+  const result = await f.client.call('health', {}, context);
+  assert.equal(result.status, 'suspended'); assert.equal(result.checkpoint.approvalId, 'proxy-approval');
+});
+
+test('context is frozen across the asynchronous decision', async t => {
+  let release; let entered; const gate = new Promise(resolve => { release = resolve; }); const arrival = new Promise(resolve => { entered = resolve; }); let body, observed;
+  const server = createServer(async (req, res) => { let raw = ''; for await (const chunk of req) raw += chunk; body = JSON.parse(raw); entered(); await gate; res.end(JSON.stringify({ outcome: 'ALLOW', decisionId: 'd', evidenceId: 'e', citations: ['c'] })); });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => server.close());
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: `http://127.0.0.1:${server.address().port}` }); dispatcher.register('test', (_args, ctx) => { observed = ctx; });
+  const ctx = { agentId: 'a', runId: 'r', purpose: 'original', toolName: 'forged', arguments: {}, argumentsHash: 'forged' };
+  const pending = dispatcher.dispatch({ toolName: 'test', args: { value: 1 }, context: ctx }); await arrival; ctx.purpose = 'changed'; release(); await pending;
+  assert.equal(body.toolName, 'test'); assert.deepEqual(body.arguments, { value: 1 }); assert.notEqual(body.argumentsHash, 'forged'); assert.equal(observed.purpose, 'original'); assert.ok(Object.isFrozen(observed));
+});
+
+test('proxy governance in structured and text MCP responses suspends runtime', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+  for (const result of [{ structuredContent: { decision: 'HUMAN_APPROVAL', approvalId: 'proxy' } }, { isError: true, content: [{ type: 'text', text: JSON.stringify({ status: 'HUMAN_APPROVAL', approvalId: 'proxy' }) }] }]) {
+    const f = await fixture(t, { result, tool: 'health', args: {} }); const store = new InMemoryCheckpointStore();
+    const runtime = new GovernedRuntime({ manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store });
+    const outcome = await runtime.run({ model: 'm', messages: [], ...context }); assert.equal(outcome.status, 'suspended'); assert.equal((await store.get(outcome.checkpoint.checkpointId)).approvalId, 'proxy');
+  }
+});
+
+test('text MCP governance denial retains its typed boundary', async t => {
+  const f = await fixture(t, { result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ decision: 'DENY' }) }] } });
+  await assert.rejects(f.client.call('health', {}, context), e => e.outcome === 'DENY' && e.evolveBoundary === 'Never do' && !e.handlerFailed);
+});
+
+test('resumed proposal is recorded before stalled model turn and carries deterministic idempotency key', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js'); const { createHash } = await import('node:crypto');
+  let release, arrived; const gate = new Promise(r => { release = r; }); const arrival = new Promise(r => { arrived = r; });
+  const f = await fixture(t, { outcome: 'HUMAN_APPROVAL', tool: 'propose', args: { kind: 'working', payload: { note: 'ok' } }, chatGate: async () => { arrived(); await gate; } });
+  const store = new InMemoryCheckpointStore(); const runtime = new GovernedRuntime({ manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store });
+  const id = (await runtime.run({ model: 'm', messages: [], ...context })).checkpoint.checkpointId; const original = await store.get(id);
+  const pending = runtime.resumeFromCheckpoint(id, 'proof', { workloadToken: context.workloadToken }); await arrival;
+  try { assert.equal((await store.get(id)).status, 'resumed'); await assert.rejects(store.recoverResuming(id, 0), /conflict/); await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof', { workloadToken: context.workloadToken }), /not pending/);
+    const mcp = f.requests.find(r => r.path === '/mcp'); assert.equal(mcp.body.params._meta.idempotencyKey, createHash('sha256').update(`${id}:${original.decisionId}:${original.argumentsHash}`).digest('hex')); assert.equal(f.requests.filter(r => r.path === '/mcp').length, 1);
+    for (const req of f.requests.filter(r => ['/mcp', '/v1/decide'].includes(r.path))) { assert.ok(!JSON.stringify(req.body).includes(context.workloadToken)); assert.equal(req.headers.authorization, `Bearer ${context.workloadToken}`); }
+  } finally { release(); } assert.equal((await pending).status, 'finished');
+});
+
+test('resume rejects changed proxy URL and identity envelope', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+  const f = await fixture(t, { outcome: 'HUMAN_APPROVAL', tool: 'health', args: {} }); const store = new InMemoryCheckpointStore(); const manifest = { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 }; const gateway = new KognitaGatewayClient({ gatewayUrl: f.url });
+  const runtime = new GovernedRuntime({ manifest, gateway, dispatcher: f.dispatcher, checkpointStore: store }); const id = (await runtime.run({ model: 'm', messages: [], ...context, subject: 's', location: 'l', principalId: 'p' })).checkpoint.checkpointId;
+  for (const key of ['purpose', 'subject', 'location', 'principalId']) await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof', { [key]: 'different' }), /mismatch/);
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: f.url }); registerKognosTools(dispatcher, { ...f.config, proxyUrl: `${f.url}/other` }); const changed = new GovernedRuntime({ manifest, gateway, dispatcher, checkpointStore: store }); await assert.rejects(changed.resumeFromCheckpoint(id, 'proof'), /profile mismatch/); assert.equal((await store.get(id)).status, 'pending');
+});
+
+test('invalid proposal is a sanitized tool error and permits model correction', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, EventStream } = await import('../src/index.js'); const f = await fixture(t, { tool: 'propose', args: { kind: 'bad', payload: { password: 'secret' } } }); const stream = new EventStream(); stream.subscribe(e => f.events.push(e));
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, events: stream }); assert.equal((await runtime.run({ model: 'm', messages: [], ...context })).status, 'finished');
+  const message = f.requests.filter(r => r.path === '/v1/chat/completions')[1].body.messages.find(m => m.role === 'tool'); assert.match(message.content, /Invalid tool arguments/); assert.doesNotMatch(message.content, /secret/); assert.ok(!f.events.some(e => e.type === 'RUN_ERROR'));
+});
+
+test('proposal previews report original bytes, truncation and scrub strings in cards and events', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore, EventStream } = await import('../src/index.js');
+  for (const length of [400, 9000]) { const payload = { text: `${'ordinary text '.repeat(Math.ceil(length / 14))} password=hidden-value`, note: context.workloadToken }; const f = await fixture(t, { outcome: 'HUMAN_APPROVAL', tool: 'propose', args: { kind: 'working', payload }, maxFileBytes: 20000 }); const store = new InMemoryCheckpointStore(); const events = new EventStream(); events.subscribe(e => f.events.push(e)); const runtime = new GovernedRuntime({ manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store, events });
+    const id = (await runtime.run({ model: 'm', messages: [], ...context })).checkpoint.checkpointId; const card = (await store.get(id)).redactedArguments; assert.equal(card.payloadBytes, Buffer.byteLength(JSON.stringify(payload))); assert.equal(card.truncated, length > 8192); if (length < 8192) assert.ok(card.payloadPreview.length > 200); assert.doesNotMatch(JSON.stringify(card), /hidden-value|workload-secret-123/); assert.doesNotMatch(JSON.stringify(f.events.find(e => e.type === 'TOOL_CALL_ARGS')), /hidden-value|workload-secret-123/);
+  }
 });
