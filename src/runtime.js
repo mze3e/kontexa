@@ -24,9 +24,10 @@ export class GovernedRuntime {
   getActiveRunHandle(runId) { return activeRuns.get(this).get(runId); }
   emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const skill = this.activeSkills?.get(fields.runId); const pin = skill ? { name: skill.name, version: skill.version, sha256: skill.sha256, decisionId: skill.decisionId, evidenceId: skill.evidenceId, citations: skill.citations } : undefined; const event = createEvent(type, scrub({ ...fields, ...(lineage ? { lineage } : {}), ...(pin ? { skill: pin } : {}) }, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
   async run(input = {}) {
-    return this.#executeRun(input);
+    const safe = input && typeof input === 'object' ? { messages: input.messages, model: input.model, tools: input.tools, sessionId: input.sessionId, runId: input.runId, workloadToken: input.workloadToken, purpose: input.purpose, subject: input.subject, location: input.location, principalId: input.principalId, lineage: input.lineage, allowedTools: input.allowedTools, maxSteps: input.maxSteps, skill: input.skill, scopes: input.scopes, entitlements: input.entitlements, permissions: input.permissions, profileHash: input.profileHash, sandboxProfile: input.sandboxProfile, decisionId: input.decisionId, evidenceId: input.evidenceId, delegationDepth: input.delegationDepth, rootRunId: input.rootRunId } : {};
+    return this.#executeRun(safe);
   }
-  async #executeRun({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId, [activatedSkill]: resumedActivation } = {}) {
+  async #executeRun({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } = {}, resumedActivation) {
     if (!Array.isArray(messages) || typeof model !== 'string' || !model) throw new TypeError('Messages and model are required');
     if (maxSteps !== undefined && (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > this.manifest.stepCap)) throw new TypeError('Invalid run step cap');
     if (allowedTools !== undefined && (!Array.isArray(allowedTools) || allowedTools.some(x => typeof x !== 'string'))) throw new TypeError('Invalid allowed tools');
@@ -63,19 +64,25 @@ export class GovernedRuntime {
     const { workloadToken: _workloadToken, ...publicContext } = state.context;
     const snapshot = freeze(structuredClone({ ...publicContext, allowedTools: state.allowedTools, sandboxProfile: extra.sandboxProfile ?? state.sandboxProfile, ...extra }));
     let decisionId = extra.decisionId ?? state.context.decisionId, evidenceId = extra.evidenceId ?? state.context.evidenceId;
-    const handle = { ...snapshot, get decisionId() { return decisionId; }, get evidenceId() { return evidenceId; }, get remainingSteps() { return remaining; }, get workloadToken() { return credential; }, consumeStep() {
+    let unused = 0;
+    const handle = { ...snapshot, get decisionId() { return decisionId; }, get evidenceId() { return evidenceId; }, get remainingSteps() { return remaining; }, consumeStep() {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
       if (remaining < 1) throw new Error('Run step cap exceeded');
       remaining -= 1; state.remainingSteps = remaining;
     }, reserveSteps(count) {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
       if (!Number.isSafeInteger(count) || count < 1 || remaining < count) throw new Error('Child step cap exceeded');
-      remaining -= count; reserved += count; state.remainingSteps = remaining;
+      remaining -= count; reserved += count; unused += count; state.remainingSteps = remaining;
+    }, noteReservedUse(count) {
+      if (runs.get(id) !== handle) throw new Error('Run handle is not active');
+      if (!Number.isSafeInteger(count) || count < 0 || count > unused) throw new Error('Child step cap exceeded');
+      unused -= count;
     }, releaseSteps(count) {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
-      if (!Number.isSafeInteger(count) || count < 1 || count > reserved) throw new Error('Child step cap exceeded');
-      reserved -= count; remaining = Math.min(state.maxSteps - state.steps, remaining + count); state.remainingSteps = remaining;
+      if (!Number.isSafeInteger(count) || count < 1 || count > unused) throw new Error('Child step cap exceeded');
+      unused -= count; reserved -= count; remaining = Math.min(state.maxSteps, remaining + count); state.remainingSteps = remaining;
     }, clearCredential() { credential = undefined; } };
+    Object.defineProperty(handle, 'workloadToken', { get() { return credential; }, enumerable: false });
     Object.freeze(handle);
     state.updateReferences = refs => { decisionId = refs.decisionId; evidenceId = refs.evidenceId; state.context.decisionId = refs.decisionId; state.context.evidenceId = refs.evidenceId; };
     runs.set(id, handle);
@@ -90,11 +97,20 @@ export class GovernedRuntime {
     const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
     if (!continuation) return activated;
     try {
-      const result = await this.#executeRun({ ...continuation, workloadToken: options.workloadToken, skill: { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 }, [activatedSkill]: activated });
-      await this.checkpointStore.markResumed(checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId });
-      return result;
+      let toolRan = false;
+      const unsubscribe = this.events.subscribe(item => { if (item?.type === 'TOOL_CALL_START' || item?.type === 'TOOL_CALL_END') toolRan = true; });
+      try {
+        const result = await this.#executeRun({ ...continuation, workloadToken: options.workloadToken, skill: { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 } }, activated);
+        await this.checkpointStore.markResumed(checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId });
+        return result;
+      } catch (error) {
+        if (toolRan) await this.checkpointStore.markResumed(checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId });
+        else await this.checkpointStore.releaseResuming(checkpointId);
+        throw error;
+      } finally { unsubscribe(); }
     } catch (error) {
-      await this.checkpointStore.releaseResuming(checkpointId);
+      const current = await this.checkpointStore.get(checkpointId);
+      if (current?.status === 'resuming') await this.checkpointStore.releaseResuming(checkpointId);
       throw error;
     }
   }
@@ -132,7 +148,8 @@ export class GovernedRuntime {
     checkResumeOptions(options, state.context);
     if (!Number.isSafeInteger(state.maxSteps) || state.maxSteps < 1) throw new Error('Invalid checkpoint step cap');
     state.maxSteps = Math.min(state.maxSteps, this.manifest.stepCap);
-    if (Number.isSafeInteger(state.remainingSteps)) state.remainingSteps = Math.min(state.remainingSteps, Math.max(0, state.maxSteps - state.steps));
+    const spent = Math.max(state.steps, Number.isSafeInteger(state.remainingSteps) ? Math.max(0, (state.maxSteps ?? this.manifest.stepCap) - state.remainingSteps) : state.steps);
+    state.remainingSteps = Math.max(0, state.maxSteps - spent);
     if (options.workloadToken) state.context.workloadToken = options.workloadToken;
     this.registerRun(state, { sandboxProfile: state.sandboxProfile, decisionId: pending.decisionId, evidenceId: pending.evidenceId, delegationDepth: state.context.lineage?.delegationDepth ?? state.delegationDepth, rootRunId: state.context.rootRunId });
     if (state.context.workloadToken) { this.credentials ??= new Map(); this.credentials.set(state.context.runId, state.context.workloadToken); }
@@ -208,7 +225,7 @@ export class GovernedRuntime {
         }
         const calls = message.tool_calls ?? [];
         if (!Array.isArray(calls)) throw new Error('Invalid tool calls');
-        if (!calls.length) { this.emit('RUN_FINISHED', { runId: state.context.runId, ...refs }); return { status: 'finished', message, ...refs }; }
+        if (!calls.length) { this.lastRunSteps = state.steps; this.emit('RUN_FINISHED', { runId: state.context.runId, ...refs }); return { status: 'finished', message, ...refs }; }
         for (let i = 0; i < calls.length; i++) {
           const result = await this.tool(state, calls[i]);
           if (result.status === 'suspended') return await this.suspend(state, calls[i], calls.slice(i + 1), result);
@@ -226,10 +243,10 @@ function checkResumeOptions(options, context) { for (const key of ['purpose', 's
 
 function approvalArguments(tool, args, workloadToken) {
   const sensitive = /secret|token|password|authorization|cookie|api.?key|private.?key|credential/i;
-  const clean = value => value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => token === 'responsibilities' || (token.length < 16 && !/\d/.test(token)) ? match : 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
+  const clean = value => value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => /^(responsibilities|bonds)$/i.test(token) || (token.length < 12 && !/\d/.test(token)) ? match : 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
   const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,safe(v,k)])); return typeof value === 'string' ? clean(value) : value; };
   if (tool === 'propose') { const payload = JSON.stringify(safe(args.payload)); return { kind: args.kind, payloadBytes: Buffer.byteLength(JSON.stringify(args.payload)), payloadPreview: payload.slice(0, 8192), truncated: payload.length > 8192 }; }
-  if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => token === 'responsibilities' || (token.length < 16 && !/\d/.test(token)) ? match : 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
+  if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => /^(responsibilities|bonds)$/i.test(token) || (token.length < 12 && !/\d/.test(token)) ? match : 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
   if (tool === 'shell_execute' || tool === 'shell_exec') { const { secrets, ...rest } = args; return { ...safe(rest), ...(secrets ? { secrets: Object.fromEntries(Object.entries(secrets).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   if (tool === 'browser_fetch') { const { headers, secretHeaders, ...rest } = args; return { ...safe(rest), ...(headers ? { headerNames: Object.keys(headers) } : {}), ...(secretHeaders ? { secretHeaders: Object.fromEntries(Object.entries(secretHeaders).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   return safe(args);

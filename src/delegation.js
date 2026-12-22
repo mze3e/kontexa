@@ -11,7 +11,7 @@ export class DelegationRunner {
   async delegate({ parentHandle, parent: suppliedParent, child, workloadToken, tokenExpiresAt, childWorkloadToken, childTokenExpiresAt }) {
     const handle = parentHandle ?? suppliedParent;
     if (!handle || !this.ownerRuntime(handle)) throw new Error('Active parent handle required');
-    const { reserveSteps, releaseSteps, consumeStep, clearCredential, workloadToken: parentCredential, ...snapshot } = handle;
+    const { reserveSteps, releaseSteps, consumeStep, clearCredential, noteReservedUse, workloadToken: parentCredential, ...snapshot } = handle;
     const parent = freeze(structuredClone(snapshot)); child = freeze(structuredClone(child));
     if (workloadToken !== parentCredential) throw new Error('Parent workload token mismatch');
     for (const key of ['runId','sessionId','agentId','purpose','subject','profileHash','decisionId','evidenceId']) required(parent?.[key], `parent ${key}`);
@@ -30,13 +30,15 @@ export class DelegationRunner {
       const skill = this.runtime.skillRegistry.resolve(child.skill.name, child.skill.version, child.skill.sha256);
       subset(skill.declaredTools, child.allowedTools, 'tools');
       if (skill.declaredPermissions.purpose !== child.purpose) throw new Error('Skill purpose mismatch');
+      subset(skill.declaredPermissions.scopes, child.scopes, 'scopes');
+      subset(skill.declaredPermissions.entitlements, child.entitlements, 'entitlements');
     }
     const credential = childWorkloadToken;
     if (!childWorkloadToken || childWorkloadToken === workloadToken) throw new Error('Distinct child workload token required');
     token({ workloadToken, tokenExpiresAt }); token({ workloadToken: credential, tokenExpiresAt: childTokenExpiresAt });
     const restricted = this.restrictedDispatcher(child);
     handle.reserveSteps(child.maxSteps);
-    const runId = randomUUID(); const lineage = freeze({ parentRunId: parent.runId, parentSessionId: parent.sessionId, parentAgentId: parent.agentId, parentDecisionId: parent.decisionId, parentEvidenceId: parent.evidenceId, delegationDepth: depth + 1, rootRunId: parent.rootRunId ?? parent.runId });
+    const runId = randomUUID(); const lineage = freeze({ parentRunId: parent.runId, parentSessionId: parent.sessionId, parentAgentId: parent.agentId, parentDecisionId: parent.decisionId, parentEvidenceId: parent.evidenceId, delegationDepth: depth + 1, rootRunId: parent.rootRunId ?? parent.runId, rootAgentId: parent.lineage?.rootAgentId ?? parent.agentId });
     let refs;
     try { refs = await this.decide(parent, child, lineage, runId, workloadToken, tokenExpiresAt); }
     catch (error) { handle.releaseSteps(child.maxSteps); throw error; }
@@ -65,7 +67,7 @@ export class DelegationRunner {
     if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { await this.checkpointStore.markClosed(checkpointId, 'expired', {}); throw new Error('Checkpoint expired'); }
     if (!approvalId || String(approvalId) !== String(record.approvalId)) throw new Error('Approval ID mismatch');
     const { parent, child, lineage, runId } = record.resumePayload ?? record;
-    if (parent.agentId !== this.runtime.manifest.agentId || parent.useCase !== this.runtime.manifest.useCase) throw new Error('Checkpoint does not match runtime');
+    if ((parent.agentId !== this.runtime.manifest.agentId && lineage?.rootAgentId !== this.runtime.manifest.agentId) || parent.useCase !== this.runtime.manifest.useCase) throw new Error('Checkpoint does not match runtime');
     const credential = childWorkloadToken;
     if (!childWorkloadToken || childWorkloadToken === workloadToken) throw new Error('Distinct child workload token required');
     token({ workloadToken, tokenExpiresAt }); token({ workloadToken: credential, tokenExpiresAt: childTokenExpiresAt });
@@ -88,9 +90,9 @@ export class DelegationRunner {
       if (!entry) throw new Error('Child tool is not registered');
       if (entry.bindingType !== 'remote' && entry.profileHash !== child.profileHash && entry.rebind) entry = entry.rebind(child.sandboxProfile);
       if (!entry || (entry.bindingType !== 'remote' && entry.profileHash !== child.profileHash)) throw new Error('Child tool sandbox profile mismatch');
-      const requiredPermissions = original.requiredPermissions ?? entry.requiredPermissions;
-      const requiredScopes = original.requiredScopes ?? entry.requiredScopes;
-      restricted.register(name, entry.handler, entry.profileHash, entry.validate, entry.normalize, { ...(entry.bindingType ? { bindingType: entry.bindingType } : {}), ...(entry.rebind ? { rebind: entry.rebind } : {}), ...(requiredPermissions ? { requiredPermissions } : {}), ...(requiredScopes ? { requiredScopes } : {}) });
+      const requiredPermissions = [...new Set([...(original.requiredPermissions ?? []), ...(entry.requiredPermissions ?? [])])];
+      const requiredScopes = [...new Set([...(original.requiredScopes ?? []), ...(entry.requiredScopes ?? [])])];
+      restricted.register(name, entry.handler, entry.profileHash, entry.validate, entry.normalize, { ...(entry.bindingType ? { bindingType: entry.bindingType } : {}), ...(entry.rebind ? { rebind: entry.rebind } : {}), ...(requiredPermissions.length ? { requiredPermissions } : {}), ...(requiredScopes.length ? { requiredScopes } : {}) });
     }
     return restricted;
   }
@@ -123,7 +125,7 @@ export class DelegationRunner {
     finally { this.#releaseRuntime(runtime); }
   }
   #ownsLineage(lineage) {
-    return lineage?.parentAgentId === this.runtime.manifest.agentId || typeof lineage?.rootRunId === 'string';
+    return lineage?.rootAgentId === this.runtime.manifest.agentId || lineage?.parentAgentId === this.runtime.manifest.agentId;
   }
   #releaseRuntime(runtime) {
     this.runtimes = this.runtimes.filter(item => item !== runtime);
@@ -132,6 +134,9 @@ export class DelegationRunner {
     const runtime = this.childRuntime(child, restricted);
     try {
       const result = await runtime.run({ messages: child.messages, model: child.model, tools: child.tools, skill: child.skill, runId, sessionId: randomUUID(), workloadToken: credential, lineage, rootRunId: lineage.rootRunId, delegationDepth: lineage.delegationDepth, purpose: parent.purpose, subject: parent.subject, principalId: parent.principalId, location: parent.location, allowedTools: child.allowedTools, scopes: child.scopes, entitlements: child.entitlements, permissions: child.permissions, maxSteps: child.maxSteps, profileHash: child.profileHash, sandboxProfile: child.sandboxProfile, decisionId: refs.decisionId, evidenceId: refs.evidenceId });
+      const used = runtime.lastRunSteps ?? child.maxSteps;
+      const parentHandle = this.getActiveRunHandle(parent.runId);
+      if (parentHandle && result.status !== 'suspended') { parentHandle.noteReservedUse?.(used); if (child.maxSteps > used) parentHandle.releaseSteps(child.maxSteps - used); }
       const output = result.status === 'suspended' ? { status: 'suspended', checkpointId: result.checkpoint?.checkpointId ?? result.checkpointId, approvalId: result.checkpoint?.pending?.approvalId ?? result.approvalId, decisionId: result.decisionId, evidenceId: result.evidenceId, expiresAt: result.checkpoint?.pending?.expiresAt ?? result.expiresAt, runId, lineage, result } : { status: 'delegated', runId, lineage, ...refs, result };
       return scrub(scrub(output, credential), parentCredential);
     } finally { this.#releaseRuntime(runtime); }

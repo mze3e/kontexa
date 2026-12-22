@@ -175,7 +175,7 @@ test('Batch B: routine decisions authenticate duplicates, bind events and enforc
     registry.register({ ...base, routineId: 'timer', trigger: { type: 'schedule', intervalMs: 60000 } });
     const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
     let calls = 0; let received; runtime.run = async input => { calls++; received = input; return 'ok'; };
-    const store = new InMemoryCheckpointStore(); const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true }) }, now: () => Date.parse('2026-01-01T00:01:30Z') });
+    const store = new InMemoryCheckpointStore(); const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) }, now: () => Date.parse('2026-01-01T00:01:30Z') });
     const firing = { routineId: 'event', triggerId: 'first', eventName: 'event', payload: { value: 'hello' }, workloadToken: 'valid' };
     outage = true; assert.equal((await runner.fire(firing)).status, 'blocked'); outage = false;
     assert.equal((await runner.fire(firing)).status, 'fired'); assert.equal((await runner.fire({ ...firing, workloadToken: 'invalid' })).status, 'blocked'); assert.equal((await runner.fire({ ...firing, workloadToken: undefined })).status, 'blocked'); assert.equal(calls, 1);

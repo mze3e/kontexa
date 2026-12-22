@@ -315,8 +315,8 @@ test('table 9: stale schedule slots are rejected and daily interval is enforced'
   now = Date.parse('2026-12-21T23:59:30Z');
   assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-21T23:59:30Z', workloadToken: 'valid' })).status, 'fired');
   now = Date.parse('2026-12-22T00:00:40Z');
-  assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-22T00:00:40Z', workloadToken: 'valid' })).status, 'fired');
-  assert.equal(calls, 2);
+  await assert.rejects(runner.fire({ routineId: 'daily', scheduledAt: '2026-12-22T00:00:40Z', workloadToken: 'valid' }), /interval/);
+  assert.equal(calls, 1);
 });
 
 test('table 11: skill activation requires sha256', async () => {

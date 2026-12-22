@@ -110,19 +110,23 @@ test('blocker 4: schedules keep valid runs and allow timing drift', async t => {
   registry.register({ routineId: 'min', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 60000 } });
   registry.register({ routineId: 'daily', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 86400000 } });
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
-  runtime.run = async () => { calls++; return { status: 'finished' }; };
+  runtime.run = async () => { calls++; now += 10000; return { status: 'finished' }; };
   let now = Date.parse('2026-12-22T09:00:00Z');
   const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
   for (let i = 0; i < 3; i++) {
     now = Date.parse('2026-12-22T09:00:00Z') + i * 60000;
     assert.equal((await runner.fire({ routineId: 'min', scheduledAt: new Date(now).toISOString(), workloadToken: 'valid' })).status, 'fired');
-    now += 10000;
   }
   assert.equal(calls, 3);
   now = Date.parse('2026-12-22T23:59:58Z');
   assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-22T23:59:58Z', workloadToken: 'valid' })).status, 'fired');
   now = Date.parse('2026-12-23T23:59:58Z');
   assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-23T23:59:58Z', workloadToken: 'valid' })).status, 'fired');
+  runtime.run = async () => { throw new Error('outage'); };
+  now = Date.parse('2026-12-24T23:59:58Z');
+  assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-24T23:59:58Z', workloadToken: 'valid' })).status, 'failed');
+  runtime.run = async () => { calls++; return { status: 'finished' }; };
+  assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-24T23:59:58Z', workloadToken: 'valid' })).status, 'fired');
 });
 
 test('blocker 5: live claims heartbeat and retries stop after a tool runs', async t => {

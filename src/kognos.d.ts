@@ -15,5 +15,6 @@ export declare class KognosClient {
   register(): void;
   proposeMemory(kind: string, payload: Record<string, unknown>, context: KognosContext, approval?: ApprovalDecision): Promise<ToolResult>;
   releaseRun(runId: string): void;
+  holdRun(runId: string, agentId: string, principalId?: string): void;
 }
 export declare function registerKognosTools(dispatcher: GovernedToolDispatcher, options: KognosOptions): ToolDefinition[];
