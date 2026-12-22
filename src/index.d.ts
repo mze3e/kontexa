@@ -9,3 +9,9 @@ export interface KontexaDescription {
 }
 
 export declare function describe(): KontexaDescription;
+
+export * from './evolve.js';
+export * from './agui.js';
+export * from './gateway.js';
+export * from './dispatcher.js';
+export * from './runtime.js';

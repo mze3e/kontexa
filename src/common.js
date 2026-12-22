@@ -1,0 +1,35 @@
+export function rejectCredentials(value, seen = new WeakSet()) {
+  if (!value || typeof value !== 'object' || seen.has(value)) return;
+  seen.add(value);
+  for (const [key, item] of Object.entries(value)) {
+    if (/^(?:api[_-]?key|.*api[_-]?key|authorization|password|secret|access[_-]?token)$/i.test(key)) throw new TypeError(`Standing credential is not allowed: ${key}`);
+    rejectCredentials(item, seen);
+  }
+}
+export function validateUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) throw new TypeError('Kognita URL is required');
+  let url;
+  try { url = new URL(value); } catch { throw new TypeError('Invalid Kognita URL'); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new TypeError('Invalid Kognita URL');
+  return url.href.replace(/\/$/, '');
+}
+export function contextHeaders(context = {}) {
+  const headers = {};
+  for (const [key, header] of Object.entries({ runId: 'X-Kognita-Run-Id', agentId: 'X-Kognita-Agent-Id', sessionId: 'X-Kognita-Session-Id', useCase: 'X-Kognita-Use-Case', workloadToken: 'X-Kognita-Workload-Token' })) {
+    if (context[key] !== undefined) {
+      if (typeof context[key] !== 'string' || !context[key] || /[\r\n]/.test(context[key])) throw new TypeError(`Invalid ${key}`);
+      headers[header] = context[key];
+    }
+  }
+  return headers;
+}
+export function references(data) {
+  const refs = data?.governance ?? data;
+  if (!refs || typeof refs.decisionId !== 'string' || !refs.decisionId.trim() || typeof refs.evidenceId !== 'string' || !refs.evidenceId.trim() || !Array.isArray(refs.citations) || refs.citations.length === 0 || refs.citations.some(c => typeof c !== 'string' || !c.trim())) throw new Error('Missing Kognita decision, evidence, or citations');
+  return { decisionId: refs.decisionId, evidenceId: refs.evidenceId, citations: [...refs.citations] };
+}
+export async function request(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try { return await fetch(url, { ...options, signal: controller.signal, redirect: 'error' }); } finally { clearTimeout(timer); }
+}
