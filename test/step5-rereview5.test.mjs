@@ -222,16 +222,16 @@ test('one-minute schedules near the slot edge keep jittered runs', async t => {
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   let calls = 0;
   runtime.run = async () => { calls++; return { status: 'finished' }; };
-  for (const jitter of [200, 500, 1000]) {
+  for (const jitter of [200, 500, 1000, 2500, 3000]) {
     let now = Date.parse('2026-12-22T09:00:55Z');
     const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
     for (let i = 0; i < 200; i++) {
       const scheduled = Date.parse('2026-12-22T09:00:55Z') + i * 60000 + (i % 2 ? -jitter : jitter);
       now = Math.max(now, scheduled);
-      assert.equal((await runner.fire({ routineId: 'min', scheduledAt: new Date(scheduled).toISOString(), workloadToken: 'valid' })).status, 'fired');
+      assert.equal((await runner.fire({ routineId: 'min', scheduledAt: new Date(scheduled).toISOString(), workloadToken: 'valid' })).status, 'fired', `jitter ${jitter} missed firing ${i}`);
     }
   }
-  assert.equal(calls, 600);
+  assert.equal(calls, 1000);
 });
 
 test('a daily retry with a later time keeps the next day', async t => {
@@ -319,6 +319,69 @@ test('retrying a failed promoted edge slot uses the same slot', async t => {
   now += 59600; const scheduledAt = new Date(now).toISOString();
   assert.equal((await runner.fire({ routineId: 'min', scheduledAt, workloadToken: 'valid' })).status, 'failed');
   assert.equal((await runner.fire({ routineId: 'min', scheduledAt, workloadToken: 'valid' })).status, 'fired');
+});
+
+test('a lost edge run retried a little later reuses the failed slot instead of reporting a duplicate', async t => {
+  const url = await listen(t, async (req, res) => { await read(req); json(res, { ...refs, outcome: 'ALLOW' }); });
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); const registry = new RoutineRegistry();
+  registry.register({ routineId: 'min', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 60000 } });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  let calls = 0; runtime.run = async () => { if (++calls === 2) throw new Error('outage'); return { status: 'finished' }; };
+  let now = Date.parse('2026-12-22T09:00:55.200Z'); const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
+  assert.equal((await runner.fire({ routineId: 'min', scheduledAt: new Date(now).toISOString(), workloadToken: 'valid' })).status, 'fired');
+  now += 59600; const scheduledAt = new Date(now).toISOString();
+  assert.equal((await runner.fire({ routineId: 'min', scheduledAt, workloadToken: 'valid' })).status, 'failed');
+  now += 100; const retryAt = new Date(now).toISOString();
+  const retried = await runner.fire({ routineId: 'min', scheduledAt: retryAt, workloadToken: 'valid' });
+  assert.equal(retried.status, 'fired');
+  assert.equal(calls, 3);
+});
+
+test('a lost edge run retried after a crash and restart reuses the failed slot instead of reporting a duplicate', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'crash-edge-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const dedupFilePath = join(dir, 'dedup.json');
+  const url = await listen(t, async (req, res) => { await read(req); json(res, { ...refs, outcome: 'ALLOW' }); });
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); const registry = new RoutineRegistry();
+  registry.register({ routineId: 'min', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 60000 } });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  let calls = 0; runtime.run = async () => { if (++calls === 2) throw new Error('outage'); return { status: 'finished' }; };
+  let now = Date.parse('2026-12-22T09:00:55.200Z');
+  let runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now, dedupFilePath });
+  assert.equal((await runner.fire({ routineId: 'min', scheduledAt: new Date(now).toISOString(), workloadToken: 'valid' })).status, 'fired');
+  now += 59600; const scheduledAt = new Date(now).toISOString();
+  assert.equal((await runner.fire({ routineId: 'min', scheduledAt, workloadToken: 'valid' })).status, 'failed');
+  // Simulate a crash and restart: a brand new runner instance with no in-memory state, only the
+  // dedup file on disk, retries a little later than the exact failed scheduledAt.
+  now += 100; const retryAt = new Date(now).toISOString();
+  runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now, dedupFilePath });
+  const retried = await runner.fire({ routineId: 'min', scheduledAt: retryAt, workloadToken: 'valid' });
+  assert.equal(retried.status, 'fired');
+  assert.equal(calls, 3);
+});
+
+test('a process that loses its claim does not keep blocking a trigger another process can still retry', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'lost-claim-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const dedupFilePath = join(dir, 'dedup.json');
+  const url = await listen(t, async (req, res) => { await read(req); json(res, { ...refs, outcome: 'ALLOW' }); });
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); const registry = new RoutineRegistry();
+  registry.register({ routineId: 'job', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  // Process A claims the trigger and hangs long enough to go stale.
+  const runnerA = new RoutineRunner({ registry, dispatcher, runtime, dedupFilePath });
+  runtime.run = async () => { await new Promise(resolve => setTimeout(resolve, 50)); throw new Error('A hangs then fails'); };
+  const pendingA = runnerA.fire({ routineId: 'job', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await runnerA.dedupStore.locked(store => { for (const item of Object.values(store.items)) if (item?.state === 'claimed') item.claimedAt = new Date(0).toISOString(); }, true);
+  // Process B steals the stale claim and also fails without running the tool.
+  const runnerB = new RoutineRunner({ registry, dispatcher, runtime, dedupFilePath });
+  const resultB = await runnerB.fire({ routineId: 'job', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  assert.equal(resultB.status, 'failed');
+  assert.equal(resultB.retryable, true);
+  assert.notEqual((await pendingA).status, 'fired');
+  // A later retry (which could land back on process A) must not be blocked by A's own stale cache.
+  runtime.run = async () => ({ status: 'finished' });
+  const retried = await runnerA.fire({ routineId: 'job', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  assert.equal(retried.status, 'fired');
 });
 
 test('denying a Kognos approval releases the registered client session', async t => {
