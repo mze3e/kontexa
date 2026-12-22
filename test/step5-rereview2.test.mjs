@@ -104,7 +104,7 @@ test('blocker 3: proxy reads only the governance envelope and takes the strictes
 
 test('blocker 4: schedules keep valid runs and allow timing drift', async t => {
   let calls = 0;
-  const url = await listen(t, async (req, res) => { for await (const chunk of req) void chunk; res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' })); });
+  const url = await listen(t, async (req, res) => { for await (const chunk of req) void chunk; now += 40; res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' })); });
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
   const registry = new RoutineRegistry();
   registry.register({ routineId: 'min', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 60000 } });

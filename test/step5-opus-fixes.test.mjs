@@ -182,7 +182,7 @@ test('Batch B: routine decisions authenticate duplicates, bind events and enforc
     const decision = requests.find(x => x.body.arguments?.payload); assert.equal(decision.body.arguments.payloadHash, argumentsHash(firing.payload)); assert.equal(decision.body.actorType, 'system'); assert.equal(decision.body.useCase, 'research'); assert.ok(Object.isFrozen(received.event)); assert.deepEqual(received.scopes, ['read']); assert.deepEqual(received.entitlements, ['one']);
     const schedule = { routineId: 'timer', scheduledAt: '2026-01-01T00:01:00Z', workloadToken: 'valid' };
     assert.equal((await runner.fire(schedule)).status, 'fired');
-    assert.equal((await runner.fire({ ...schedule, triggerId: 'changed', scheduledAt: '2026-01-01T00:01:01.000+00:00' })).status, 'fired'); assert.equal(calls, 2);
+    assert.notEqual((await runner.fire({ ...schedule, triggerId: 'changed', scheduledAt: '2026-01-01T00:01:01.000+00:00' })).status, 'fired'); assert.equal(calls, 2);
     await assert.rejects(runner.fire({ ...schedule, scheduledAt: '2099-01-01T00:00:00Z' })); await assert.rejects(runner.fire({ ...schedule, scheduledAt: '2026-01-01T00:01:31Z' }));
     outcome = 'HUMAN_APPROVAL'; const pending = await runner.fire({ ...firing, triggerId: 'approval' }); assert.equal(pending.status, 'suspended'); assert.ok(pending.checkpointId); outcome = 'ALLOW';
     assert.equal((await runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid' })).status, 'fired');
@@ -241,7 +241,9 @@ test('daily schedule canonicalizes all equivalent timestamps and rejects future 
   const times = ['2026-12-22T09:00:00Z', '2026-12-22T09:00:00.000Z', '2026-12-22T09:00:00+00:00', '2026-12-22T09:00:01Z'];
   const results = [];
   for (const [index, scheduledAt] of times.entries()) results.push(await f.runner.fire({ ...base, scheduledAt, triggerId: `changed-${index}` }));
-  assert.ok(results.every(result => result.status === 'fired' && result.idempotencyKey === results[0].idempotencyKey));
+  assert.equal(results[0].status, 'fired');
+  assert.ok(results.every(result => result.idempotencyKey === results[0].idempotencyKey));
+  assert.ok(results.slice(1).every(result => result.status !== 'fired'));
   assert.equal(f.requests.filter(item => item.path.includes('/chat/')).length, 1);
   const decisions = f.requests.filter(item => item.body.toolName === 'routine.trigger');
   assert.equal(decisions.length, 4);

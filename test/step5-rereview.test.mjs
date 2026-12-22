@@ -303,13 +303,13 @@ test('table 7: failed routine execution stays retryable after restart', async t 
 
 test('table 9: stale schedule slots are rejected and daily interval is enforced', async t => {
   let calls = 0;
-  const url = await listen(t, async (req, res) => { for await (const chunk of req) void chunk; res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' })); });
+  let now = Date.parse('2026-12-22T09:00:00Z');
+  const url = await listen(t, async (req, res) => { for await (const chunk of req) void chunk; now += 40; res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' })); });
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
   const registry = new RoutineRegistry();
   registry.register({ routineId: 'daily', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 86400000 } });
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   runtime.run = async () => { calls++; return { status: 'finished' }; };
-  let now = Date.parse('2026-12-22T09:00:00Z');
   const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
   await assert.rejects(runner.fire({ routineId: 'daily', scheduledAt: '1969-01-01T00:00:00Z', workloadToken: 'valid' }), /current|premature/);
   now = Date.parse('2026-12-21T23:59:30Z');

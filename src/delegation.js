@@ -98,6 +98,7 @@ export class DelegationRunner {
   }
   childRuntime(child, restricted = this.restrictedDispatcher(child)) {
     const source = this.runtime;
+    if (source.dispatcher.releaseRun) restricted.releaseRun = runId => source.dispatcher.releaseRun(runId);
     const runtime = new GovernedRuntime({ manifest: { ...source.manifest, agentId: child.agentId, stepCap: Math.min(source.manifest.stepCap, child.maxSteps) }, gateway: source.gateway, dispatcher: restricted, events: source.events, skillRegistry: source.skillRegistry, checkpointStore: this.checkpointStore ?? source.checkpointStore, approvalAdapter: source.approvalAdapter });
     this.runtimes.push(runtime);
     return runtime;
@@ -132,14 +133,27 @@ export class DelegationRunner {
   }
   async execute(parent, child, lineage, runId, refs, credential, parentCredential, restricted) {
     const runtime = this.childRuntime(child, restricted);
+    let settled = false;
     try {
       const result = await runtime.run({ messages: child.messages, model: child.model, tools: child.tools, skill: child.skill, runId, sessionId: randomUUID(), workloadToken: credential, lineage, rootRunId: lineage.rootRunId, delegationDepth: lineage.delegationDepth, purpose: parent.purpose, subject: parent.subject, principalId: parent.principalId, location: parent.location, allowedTools: child.allowedTools, scopes: child.scopes, entitlements: child.entitlements, permissions: child.permissions, maxSteps: child.maxSteps, profileHash: child.profileHash, sandboxProfile: child.sandboxProfile, decisionId: refs.decisionId, evidenceId: refs.evidenceId });
-      const used = runtime.lastRunSteps ?? child.maxSteps;
-      const parentHandle = this.getActiveRunHandle(parent.runId);
-      if (parentHandle && result.status !== 'suspended') { parentHandle.noteReservedUse?.(used); if (child.maxSteps > used) parentHandle.releaseSteps(child.maxSteps - used); }
+      if (result.status !== 'suspended') this.#settleReservation(parent.runId, child.maxSteps, runtime.lastRunRemaining ?? 0);
+      settled = true;
       const output = result.status === 'suspended' ? { status: 'suspended', checkpointId: result.checkpoint?.checkpointId ?? result.checkpointId, approvalId: result.checkpoint?.pending?.approvalId ?? result.approvalId, decisionId: result.decisionId, evidenceId: result.evidenceId, expiresAt: result.checkpoint?.pending?.expiresAt ?? result.expiresAt, runId, lineage, result } : { status: 'delegated', runId, lineage, ...refs, result };
       return scrub(scrub(output, credential), parentCredential);
+    } catch (error) {
+      if (!settled) this.#settleReservation(parent.runId, child.maxSteps, runtime.lastRunRemaining ?? 0);
+      throw error;
     } finally { this.#releaseRuntime(runtime); }
+  }
+  #settleReservation(parentRunId, reserved, remaining) {
+    const parentHandle = this.getActiveRunHandle(parentRunId);
+    if (!parentHandle) return;
+    const unused = Math.max(0, Math.min(reserved, Number.isSafeInteger(remaining) ? remaining : 0));
+    const used = Math.max(0, reserved - unused);
+    try {
+      if (used) parentHandle.noteReservedUse?.(used);
+      if (unused) parentHandle.releaseSteps(unused);
+    } catch { /* a resumed parent handle does not own the earlier reservation */ }
   }
 }
 

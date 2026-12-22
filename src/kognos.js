@@ -72,6 +72,26 @@ function kognitaProxyOutcome(value) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || data.outcome === undefined) return null;
   return { source: data, outcome: knownOutcome(data.outcome) ?? 'DENY' };
 }
+function knownId(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
+  if (typeof value === 'string' && value.trim()) return value;
+  return undefined;
+}
+function proxyReference(value, camel, snake) {
+  const data = value?.error?.data;
+  const sources = [value?.error?.data, value?.governance, value?.result?.governance, value?._meta?.governance];
+  for (const source of sources) {
+    const found = knownId(source?.[camel]) ?? knownId(source?.[snake]);
+    if (found) return found;
+  }
+  if (camel === 'approvalId') {
+    for (const check of Array.isArray(data?.checks) ? data.checks : []) {
+      const found = knownId(check?.approval_id) ?? knownId(check?.approvalId);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
 function governanceOutcome(value, status) {
   const found = [];
   collectGovernance(value, found);
@@ -83,11 +103,16 @@ function governanceOutcome(value, status) {
   const selected = found[0];
   if (selected && selected.outcome !== 'ALLOW') {
     const error = new Error(`Tool ${selected.outcome.toLowerCase()}`); error.governanceOutcome = selected.outcome;
-    const data = value?.error?.data;
-    for (const key of ['approvalId', 'decisionId', 'evidenceId', 'expiresAt']) error[key] = selected.source?.[key] ?? data?.[key] ?? value?.governance?.[key] ?? value?.result?.governance?.[key] ?? value?._meta?.governance?.[key];
-    if (selected.outcome === 'HUMAN_APPROVAL' && !error.approvalId && typeof data?.request_id === 'string' && data.request_id) error.approvalId = data.request_id;
-    if (!error.decisionId && typeof data?.request_id === 'string') error.decisionId = data.request_id;
-    if (!error.evidenceId && Array.isArray(data?.citations) && typeof data.citations[0] === 'string') error.evidenceId = data.citations[0];
+    // Kognita 0.9.0 stores Approval.id and EvidenceEvent.id as integers. The MCP
+    // denial body carries request_id and citations; those are not those IDs.
+    const approvalId = knownId(selected.source?.approvalId) ?? knownId(selected.source?.approval_id) ?? proxyReference(value, 'approvalId', 'approval_id');
+    const decisionId = knownId(selected.source?.decisionId) ?? knownId(selected.source?.decision_id) ?? proxyReference(value, 'decisionId', 'decision_id');
+    const evidenceId = knownId(selected.source?.evidenceId) ?? knownId(selected.source?.evidence_id) ?? proxyReference(value, 'evidenceId', 'evidence_id');
+    const expiresAt = selected.source?.expiresAt ?? value?.error?.data?.expiresAt ?? value?.governance?.expiresAt;
+    if (approvalId) error.approvalId = approvalId;
+    if (decisionId) error.decisionId = decisionId;
+    if (evidenceId) error.evidenceId = evidenceId;
+    if (expiresAt) error.expiresAt = expiresAt;
     throw error;
   }
 }
@@ -131,5 +156,7 @@ export class KognosClient {
 export function registerKognosTools(dispatcher, options) {
   const client = new KognosClient({ ...options, dispatcher });
   client.register();
+  const previous = dispatcher.releaseRun?.bind(dispatcher);
+  dispatcher.releaseRun = runId => { previous?.(runId); client.releaseRun(runId); };
   return FIRM_BRAIN_TOOLS.map(name => ({ type: 'function', function: { name, description: `Governed Firm Brain ${name}`, parameters: { type: 'object', properties: schemas[name][0], required: schemas[name][1], additionalProperties: false } } }));
 }

@@ -73,9 +73,12 @@ test('Kognita 0.9.0 proxy outcomes are read from error.data.outcome and HTTP sta
   }
   await assert.rejects(call(403, body => ({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'DENY', data: { outcome: 'DENY', citations: ['rule'], request_id: 'req-deny' } } })), error => error.outcome === 'DENY');
   await assert.rejects(call(403, body => ({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'ESCALATE', data: { outcome: 'ESCALATE', citations: ['rule'], request_id: 'req-esc' } } })), error => error.outcome === 'ESCALATE');
-  const approval = await call(403, body => ({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'HUMAN_APPROVAL', data: { outcome: 'HUMAN_APPROVAL', citations: ['rule'], request_id: 'req-approval' } } }));
+  const approval = await call(403, body => ({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'HUMAN_APPROVAL', data: { outcome: 'HUMAN_APPROVAL', citations: ['RULE-7'], request_id: 'req-approval', approval_id: 42, evidence_id: 99 } } }));
   assert.equal(approval.status, 'suspended');
-  assert.equal(approval.checkpoint.approvalId, 'req-approval');
+  assert.equal(approval.checkpoint.approvalId, '42');
+  assert.equal(approval.evidenceId, '99');
+  assert.notEqual(approval.checkpoint.approvalId, 'req-approval');
+  assert.notEqual(approval.evidenceId, 'RULE-7');
   const ordinary = await call(200, body => ({ jsonrpc: '2.0', id: body.id, result: { status: 'DENY', structuredContent: { content: { note: 1 } } } }));
   assert.equal(ordinary.status, 'executed');
 });
@@ -147,14 +150,14 @@ test('new defect 3: another agent cannot resume a child checkpoint', async t => 
 });
 
 test('new defect 4 and table 9: schedule retry works and midnight does not double run', async t => {
-  const url = await listen(t, async (req, res) => { for await (const chunk of req) void chunk; res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' })); });
+  let now = Date.parse('2026-12-22T09:00:00Z');
+  const url = await listen(t, async (req, res) => { for await (const chunk of req) void chunk; now += 25; res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' })); });
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
   const registry = new RoutineRegistry();
   registry.register({ routineId: 'daily', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 86400000 } });
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   let fail = true; let calls = 0;
   runtime.run = async () => { calls++; if (fail) throw new Error('outage'); return { status: 'finished' }; };
-  let now = Date.parse('2026-12-22T09:00:00Z');
   const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
   assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-22T09:00:00Z', workloadToken: 'valid' })).retryable, true);
   fail = false;
@@ -176,10 +179,14 @@ test('new defect 5: distinct events run while a routine is busy', async t => {
   const registry = new RoutineRegistry();
   registry.register({ routineId: 'event', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
-  let runs = 0;
-  runtime.run = async () => { runs++; await new Promise(resolve => setTimeout(resolve, 30)); return { status: 'finished' }; };
+  let runs = 0; let release;
+  const started = new Promise(resolve => { release = resolve; });
+  runtime.run = async () => { runs++; release(); await new Promise(resolve => setTimeout(resolve, 40)); return { status: 'finished' }; };
   const runner = new RoutineRunner({ registry, dispatcher, runtime });
-  const results = await Promise.all([0, 1, 2].map(index => runner.fire({ routineId: 'event', triggerId: `t${index}`, eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' })));
+  const first = runner.fire({ routineId: 'event', triggerId: 't0', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  await started;
+  const rest = await Promise.all([1, 2].map(index => runner.fire({ routineId: 'event', triggerId: `t${index}`, eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' })));
+  const results = [await first, ...rest];
   assert.deepEqual(results.map(item => item.status), ['fired', 'fired', 'fired']);
   assert.equal(runs, 3);
 });
@@ -199,17 +206,31 @@ test('new defect 7: a finished claim is not reopened and a crashed payment is no
   const url = await listen(t, async (req, res) => { for await (const chunk of req) void chunk; res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' })); });
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
   let payments = 0;
-  dispatcher.register('pay', () => { payments++; return { paid: true }; }, 'p');
   const registry = new RoutineRegistry();
   registry.register({ routineId: 'pay', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 2, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
-  runtime.run = async () => { payments++; return { status: 'finished' }; };
   const path = join(dir, 'dedup.json');
+  let sawMarker = false;
+  dispatcher.register('pay', async () => {
+    const saved = JSON.parse(await (await import('node:fs/promises')).readFile(path, 'utf8'));
+    sawMarker = Object.values(saved).some(item => item?.toolRan === true);
+    payments++;
+    return { paid: true };
+  }, 'p');
+  let chats = 0;
+  runtime.gateway.complete = async () => {
+    chats++;
+    if (chats === 1) return { ...refs, choices: [{ message: { role: 'assistant', tool_calls: [{ id: 'c', function: { name: 'pay', arguments: '{}' } }] } }] };
+    return { ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] };
+  };
   const runner = new RoutineRunner({ registry, dispatcher, runtime, dedupFilePath: path });
   assert.equal((await runner.fire({ routineId: 'pay', triggerId: 'done', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' })).status, 'fired');
+  assert.equal(sawMarker, true);
+  assert.equal(payments, 1);
   const store = runner.dedupStore;
-  const key = (await store.locked(items => Object.keys(items.items).find(item => items.items[item]?.state === 'completed')));
-  await store.locked(items => { items.items[key] = { ...items.items[key], state: 'claimed', claimedAt: new Date(Date.now() - 40000).toISOString(), toolRan: true }; }, true);
+  const key = await store.locked(items => Object.keys(items.items).find(item => items.items[item]?.toolRan === true));
+  assert.ok(key);
+  await store.locked(items => { items.items[key] = { ...items.items[key], state: 'claimed', claimedAt: new Date(Date.now() - 40000).toISOString() }; }, true);
   const again = await new RoutineRunner({ registry, dispatcher, runtime, dedupFilePath: path }).fire({ routineId: 'pay', triggerId: 'done', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
   assert.notEqual(again.status, 'fired');
   assert.equal(payments, 1);
@@ -255,10 +276,14 @@ test('remaining rereview3 defects: tokens, permissions, sessions, and child skil
 });
 
 test('new defect 2: redelivery reuses the open routine approval', async t => {
+  const waits = [];
   const url = await listen(t, async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw || '{}');
-    if (body.toolName === 'routine.trigger') return res.end(JSON.stringify({ ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'rap', expiresAt: '2099-01-01T00:00:00Z' }));
+    if (body.toolName === 'routine.trigger') {
+      await new Promise(resolve => waits.push(resolve));
+      return res.end(JSON.stringify({ ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'rap', expiresAt: '2099-01-01T00:00:00Z' }));
+    }
     return res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' }));
   });
   const store = new InMemoryCheckpointStore();
@@ -267,9 +292,19 @@ test('new defect 2: redelivery reuses the open routine approval', async t => {
   registry.register({ routineId: 'event', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
-  const first = await runner.fire({ routineId: 'event', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
-  const second = await runner.fire({ routineId: 'event', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  const firstFire = runner.fire({ routineId: 'event', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  while (waits.length < 1) await new Promise(resolve => setTimeout(resolve, 5));
+  const redelivery = runner.fire({ routineId: 'event', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  while (waits.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  waits.shift()();
+  const first = await firstFire;
+  runtime.run = async () => { throw new Error('outage'); };
+  const resumed = await runner.resumeTrigger(first.checkpointId, { workloadToken: 'valid', approval: 'proof' });
+  assert.equal(resumed.status, 'failed');
+  waits.shift()();
+  const second = await redelivery;
   assert.equal(first.status, 'suspended');
+  assert.equal(second.status, 'suspended');
   assert.equal(second.checkpointId, first.checkpointId);
   assert.equal((await store.listPending()).length, 1);
 });
