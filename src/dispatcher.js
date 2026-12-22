@@ -19,14 +19,15 @@ export class GovernedToolDispatcher {
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new TypeError('Invalid timeout');
     this.handlers = new Map();
   }
-  register(name, handler) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); this.handlers.set(name, handler); }
+  register(name, handler, profileHash) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); if (this.handlers.has(name)) throw new Error('Duplicate tool registration'); this.handlers.set(name, { handler, profileHash }); }
   async dispatch({ toolName, args, context, approval, onDecision, beforeHandler }) {
     if (typeof toolName !== 'string' || !toolName || !context?.agentId || !context?.runId) throw new GovernedToolError('Tool and run identity are required');
     let hash;
-    try { hash = argumentsHash(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { cause }); }
+    try { args = structuredClone(args); hash = argumentsHash(args); const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } }; freeze(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { cause }); }
+    const profileHash = this.handlers.get(toolName)?.profileHash;
     let data, refs, outcome;
     try {
-      const response = await request(`${this.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders(context) }, body: JSON.stringify({ toolName, arguments: args, argumentsHash: hash, ...context, ...(approval ? { approval } : {}) }) }, this.timeoutMs);
+      const response = await request(`${this.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders(context) }, body: JSON.stringify({ toolName, arguments: args, argumentsHash: hash, ...(profileHash ? { profileHash } : {}), ...context, ...(approval ? { approval } : {}) }) }, this.timeoutMs);
       if (!response.ok) throw new Error(`Proxy returned HTTP ${response.status}`);
       data = await response.json(); refs = references(data);
       outcome = data.outcomes === undefined ? normalizeOutcome(data.outcome) : strongestOutcome([data.outcome, ...data.outcomes]);
@@ -38,11 +39,11 @@ export class GovernedToolDispatcher {
     }
     if (onDecision) onDecision(governance);
     if (outcome === 'DENY' || outcome === 'ESCALATE') throw new GovernedToolError(`Tool ${outcome.toLowerCase()}`, governance);
-    if (outcome === 'HUMAN_APPROVAL') return { status: 'suspended', ...governance, checkpoint: { decisionId: refs.decisionId, evidenceId: refs.evidenceId, agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash, approvalId: normalizeApprovalId(data.approvalId ?? data.approval?.approvalId), expiresAt: data.expiresAt ?? data.approval?.expiresAt, requestedAt: new Date().toISOString() } };
-    const handler = this.handlers.get(toolName);
+    if (outcome === 'HUMAN_APPROVAL') return { status: 'suspended', ...governance, checkpoint: { decisionId: refs.decisionId, evidenceId: refs.evidenceId, agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash, profileHash, approvalId: normalizeApprovalId(data.approvalId ?? data.approval?.approvalId), expiresAt: data.expiresAt ?? data.approval?.expiresAt, requestedAt: new Date().toISOString() } };
+    const handler = this.handlers.get(toolName)?.handler;
     if (!handler) throw new GovernedToolError('Tool is not registered', governance);
     if (beforeHandler) await beforeHandler();
-    const result = await handler(args, context);
+    let result; try { result = await handler(args, context); } catch (error) { const message = String(error?.message ?? 'Tool failed').replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:]+[\/\\])*[^\s:]*/g, '[path]'); throw new GovernedToolError(message, { ...governance, handlerFailed: true }); }
     return { status: 'executed', result, ...governance };
   }
 }

@@ -10,5 +10,5 @@ export declare class GovernedToolDispatcher {
   constructor(config: { proxyUrl: string; timeoutMs?: number });
   url: string; timeoutMs: number;
   register(name: string, handler: (args: unknown, context: RunContext) => unknown | Promise<unknown>): void;
-  dispatch(input: { toolName: string; args: unknown; context: RunContext; approval?: ApprovalDecision; onDecision?: (refs: DecisionReferences) => void }): Promise<ToolResult>;
+  dispatch(input: { toolName: string; args: unknown; context: RunContext; approval?: ApprovalDecision; beforeHandler?: () => void | Promise<void>; onDecision?: (refs: DecisionReferences) => void }): Promise<ToolResult>;
 }
