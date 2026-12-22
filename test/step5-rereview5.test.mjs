@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -416,6 +417,56 @@ test('failed approved child after its parent ends cannot retry beyond the reserv
   await assert.rejects(runner.resumeDelegation(input));
 });
 
+test('E2E: a live parent with step cap 6 stays within budget after a real child model outage and retry', async t => {
+  let calls = 0; let fail = true;
+  const url = await listen(t, async (req, res) => {
+    const body = await read(req);
+    if (req.url.includes('/chat/')) {
+      calls++;
+      if (fail) { fail = false; return json(res, { error: 'outage' }, 500); }
+      return json(res, { ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] });
+    }
+    json(res, { ...refs, outcome: 'ALLOW' });
+  });
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 6 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
+  const handle = runtime.registerRun({ context: { runId: 'live', agentId: 'parent' }, maxSteps: 6, steps: 1 });
+  handle.reserveSteps(3);
+  const parent = { agentId: 'parent', useCase: 'research', runId: 'live', sessionId: 's', purpose: 'research', subject: 's' };
+  const child = { agentId: 'child', maxSteps: 3, allowedTools: [], messages: [], model: 'm', sandboxProfile: profile, profileHash: profile.profileHash };
+  await store.save({ checkpointId: 'live-outage', kind: 'delegation', runId: 'live', agentId: 'parent', approvalId: 'ap', decisionId: 'd', evidenceId: 'e', toolName: 'agent.delegate', argumentsHash: 'hash', status: 'approved', resumePayload: { kind: 'delegation', parent, child, lineage: { rootAgentId: 'parent', rootRunId: 'live', delegationDepth: 1 }, runId: 'child-run', reservedSteps: 3 } });
+  const input = { checkpointId: 'live-outage', approvalId: 'ap', workloadToken: 'parent-token', childWorkloadToken: 'child-token' };
+  await assert.rejects(runner.resumeDelegation(input));
+  assert.equal((await runner.resumeDelegation(input)).status, 'delegated');
+  assert.equal(calls, 2, 'one real outage call and one real retry call were made');
+  assert.equal(handle.remainingSteps, 3, 'the parent step cap of 6 minus its own step and the two real child model calls');
+});
+
+test('E2E: a child model outage retried after the parent ended also stays within the step cap', async t => {
+  let calls = 0; let fail = true;
+  const url = await listen(t, async (req, res) => {
+    const body = await read(req);
+    if (req.url.includes('/chat/')) {
+      calls++;
+      if (fail) { fail = false; return json(res, { error: 'outage' }, 500); }
+      return json(res, { ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] });
+    }
+    json(res, { ...refs, outcome: 'ALLOW' });
+  });
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 6 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
+  const parent = { agentId: 'parent', useCase: 'research', runId: 'gone', sessionId: 's', purpose: 'research', subject: 's' };
+  const child = { agentId: 'child', maxSteps: 3, allowedTools: [], messages: [], model: 'm', sandboxProfile: profile, profileHash: profile.profileHash };
+  await store.save({ checkpointId: 'gone-outage', kind: 'delegation', runId: 'gone', agentId: 'parent', approvalId: 'ap', decisionId: 'd', evidenceId: 'e', toolName: 'agent.delegate', argumentsHash: 'hash', status: 'approved', resumePayload: { kind: 'delegation', parent, child, lineage: { rootAgentId: 'parent', rootRunId: 'gone', delegationDepth: 1 }, runId: 'child-run', reservedSteps: 3 } });
+  const input = { checkpointId: 'gone-outage', approvalId: 'ap', workloadToken: 'parent-token', childWorkloadToken: 'child-token' };
+  await assert.rejects(runner.resumeDelegation(input));
+  assert.equal((await store.get('gone-outage')).status, 'resumed');
+  await assert.rejects(runner.resumeDelegation(input));
+  assert.equal(calls, 1, 'with no live parent to fund the retry, the closed checkpoint must not make a second model call');
+});
+
 test('recovering an interrupted delegation does not reopen its child budget', async () => {
   const store = new InMemoryCheckpointStore();
   await store.save({ checkpointId: 'interrupted', kind: 'delegation', status: 'approved', resumePayload: { reservedSteps: 3 } });
@@ -442,4 +493,95 @@ test('resuming a locally expired delegation does not release the parent session'
   await store.save({ checkpointId: 'expired-delegation', kind: 'delegation', toolName: 'agent.delegate', runId: 'parent-run', status: 'pending', expiresAt: new Date(0).toISOString() });
   await assert.rejects(runtime.resumeFromCheckpoint('expired-delegation', 'proof'), /expired/);
   assert.deepEqual(released, []);
+});
+
+test('resuming a locally expired skill checkpoint is rejected and releases its run', async () => {
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: 'http://localhost' }); const released = [];
+  dispatcher.releaseRun = id => released.push(id);
+  const registry = new SkillRegistry();
+  const manifest = { name: 'expiring', version: '1.0.0', instructions: 'Work', declaredTools: [], declaredPermissions: { purpose: 'research', scopes: [], entitlements: [] } };
+  const sha256 = computeSkillHash(manifest); registry.register({ ...manifest, sha256 });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: 'http://localhost' }), dispatcher, skillRegistry: registry, checkpointStore: store });
+  await store.save({ checkpointId: 'expired-skill', runId: 'run', agentId: 'a', toolName: 'skill.activate', approvalId: 'ap', status: 'pending', expiresAt: new Date(0).toISOString(), toolArgs: { name: 'expiring', version: '1.0.0', sha256 }, resumePayload: { kind: 'skill', context: { agentId: 'a', useCase: 'research', runId: 'run' }, allowedTools: [] } });
+  await assert.rejects(runtime.resumeSkill('expired-skill', 'proof', { workloadToken: 'tok' }), /expired/);
+  assert.deepEqual(released, ['run']);
+  assert.equal((await store.get('expired-skill')).status, 'expired');
+});
+
+test('a directly listed routine trigger checkpoint releases its session when it expires', async t => {
+  const url = await listen(t, async (req, res) => { await read(req); json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'rap', expiresAt: '2099-01-01T00:00:00Z' }); });
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); const released = [];
+  dispatcher.releaseRun = id => released.push(id);
+  const registry = new RoutineRegistry();
+  registry.register({ routineId: 'job', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
+  const otherKey = createHash('sha256').update(JSON.stringify(['job', 'other-trigger'])).digest('hex');
+  await store.save({ checkpointId: 'stale-trigger', runId: 'stale-run', agentId: 'a', toolName: 'routine.trigger', approvalId: 'ap', status: 'pending', expiresAt: new Date(0).toISOString(), toolArgs: { idempotencyKey: otherKey } });
+  await runner.fire({ routineId: 'job', triggerId: 'unrelated', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  assert.deepEqual(released, ['stale-run']);
+  assert.equal((await store.get('stale-trigger')).status, 'expired');
+});
+
+test('resumeTrigger refuses a duplicate resume once this process already recorded the trigger as fired', async t => {
+  let payments = 0;
+  const url = await listen(t, async (req, res) => {
+    const body = await read(req);
+    if (req.url.includes('/chat/')) {
+      const tools = (body.messages ?? []).filter(message => message.role === 'tool').length;
+      if (tools === 0) return json(res, { ...refs, choices: [{ message: { role: 'assistant', tool_calls: [{ id: 'c', function: { name: 'pay', arguments: '{}' } }] } }] });
+      return json(res, { ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] });
+    }
+    if (body.toolName === 'routine.trigger') return json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'rap' });
+    json(res, { ...refs, outcome: 'ALLOW' });
+  });
+  const store = new InMemoryCheckpointStore();
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); dispatcher.register('pay', () => { payments++; return { paid: true }; }, 'p');
+  const registry = new RoutineRegistry();
+  registry.register({ routineId: 'pay', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 2, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  const adapter = { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) };
+  const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter });
+  const pending = await runner.fire({ routineId: 'pay', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  const original = await store.get(pending.checkpointId);
+  assert.equal((await runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' })).status, 'fired');
+  assert.equal(payments, 1);
+  // A replayed approval decision (e.g. after a crashed status write) can hand resumeTrigger the same
+  // checkpoint again while this process still remembers, in memory, that the trigger already fired.
+  store.items[pending.checkpointId] = { ...store.items[pending.checkpointId], status: 'approved', toolArgs: original.toolArgs, resumePayload: original.resumePayload };
+  await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }), /already ran/);
+  assert.equal(payments, 1);
+});
+
+test('resumeTrigger refuses a duplicate resume when the dedup store already recorded the tool as run', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'resume-claim-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  let payments = 0;
+  const url = await listen(t, async (req, res) => {
+    const body = await read(req);
+    if (req.url.includes('/chat/')) {
+      const tools = (body.messages ?? []).filter(message => message.role === 'tool').length;
+      if (tools === 0) return json(res, { ...refs, choices: [{ message: { role: 'assistant', tool_calls: [{ id: 'c', function: { name: 'pay', arguments: '{}' } }] } }] });
+      return json(res, { ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] });
+    }
+    if (body.toolName === 'routine.trigger') return json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'rap' });
+    json(res, { ...refs, outcome: 'ALLOW' });
+  });
+  const store = new InMemoryCheckpointStore();
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); dispatcher.register('pay', () => { payments++; return { paid: true }; }, 'p');
+  const registry = new RoutineRegistry();
+  registry.register({ routineId: 'pay', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 2, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  const adapter = { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) };
+  const dedupFilePath = join(dir, 'dedup.json');
+  const runnerA = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, dedupFilePath, approvalAdapter: adapter });
+  const pending = await runnerA.fire({ routineId: 'pay', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  const original = await store.get(pending.checkpointId);
+  assert.equal((await runnerA.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' })).status, 'fired');
+  assert.equal(payments, 1);
+  // A fresh process (its own in-memory #firings is empty) must still defer to the dedup store, which
+  // already shows the payment tool ran for this idempotency key.
+  store.items[pending.checkpointId] = { ...store.items[pending.checkpointId], status: 'approved', toolArgs: original.toolArgs, resumePayload: original.resumePayload };
+  const runnerB = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, dedupFilePath, approvalAdapter: adapter });
+  await assert.rejects(runnerB.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }), /already ran/);
+  assert.equal(payments, 1);
 });

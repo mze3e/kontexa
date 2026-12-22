@@ -93,6 +93,11 @@ export class GovernedRuntime {
     const record = await this.checkpointStore.get(checkpointId);
     const context = record?.resumePayload?.context;
     if (!record || record.agentId !== this.manifest.agentId || context?.agentId !== this.manifest.agentId || context?.useCase !== this.manifest.useCase) throw new Error('Checkpoint does not match agent or use case');
+    if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) {
+      await this.checkpointStore.markClosed(checkpointId, 'expired', {});
+      this.dispatcher.releaseRun?.(record.runId);
+      throw new Error('Checkpoint expired');
+    }
     const continuation = record?.resumePayload?.continuation;
     const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
     if (!continuation) return activated;

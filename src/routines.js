@@ -28,6 +28,7 @@ export class RoutineRunner {
   #retrySlots = new Set();
   #retryScheduled = new Map();
   #retrySlotStarts = new Map();
+  #retryByRoutine = new Map();
   #active = new Set();
   constructor({ registry, skills, dispatcher, runtime, dedupFilePath, checkpointStore, approvalAdapter, now = () => Date.now() }) {
     if (!(registry instanceof RoutineRegistry) || !dispatcher || !(runtime instanceof GovernedRuntime) || typeof now !== 'function') throw new TypeError('Invalid routine runner');
@@ -57,13 +58,19 @@ export class RoutineRunner {
       if (!Number.isFinite(time) || !Number.isFinite(now) || time > now) throw new TypeError('Invalid or premature scheduled time');
       slotStart = Math.floor(time / t.intervalMs) * t.intervalMs;
       const nextSlot = slotStart + t.intervalMs;
-      if (nextSlot - time <= driftMs && now >= nextSlot - driftMs) slotStart = nextSlot;
       const previous = this.dedupStore ? await this.dedupStore.locked(store => store.items[`last:${routineId}`] ?? null) : null;
       const previousSlot = this.#lastSlot.get(routineId) ?? previous?.slot;
       const previousScheduled = this.#lastScheduled.get(routineId) ?? previous?.scheduledAt;
+      if ((!Number.isFinite(previousSlot) || slotStart <= previousSlot) && nextSlot - time <= driftMs && now >= nextSlot - driftMs) slotStart = nextSlot;
       const edgeWindow = t.intervalMs >= 86400000 ? driftMs + 250 : 2 * driftMs;
-      if (Number.isFinite(previousSlot) && slotStart <= previousSlot && Number.isFinite(previousScheduled) && time - previousScheduled >= t.intervalMs - driftMs && (previousSlot + t.intervalMs) - time <= edgeWindow) slotStart = previousSlot + t.intervalMs;
-      const retrySlot = this.#retrySlotStarts.get(`${routineId}:${new Date(time).toISOString()}`) ?? (this.dedupStore ? await this.dedupStore.locked(store => Object.values(store.items).find(item => item?.state === 'retryable' && item.routineId === routineId && item.scheduledAt === new Date(time).toISOString())?.slotStart) : undefined);
+      const elapsedToleranceMs = Math.min(6000, Math.max(1, Math.floor(t.intervalMs / 10)));
+      if (Number.isFinite(previousSlot) && slotStart <= previousSlot && Number.isFinite(previousScheduled) && time - previousScheduled >= t.intervalMs - elapsedToleranceMs && (previousSlot + t.intervalMs) - time <= edgeWindow) slotStart = previousSlot + t.intervalMs;
+      let retrySlot = this.#retrySlotStarts.get(`${routineId}:${new Date(time).toISOString()}`) ?? (this.dedupStore ? await this.dedupStore.locked(store => Object.values(store.items).find(item => item?.state === 'retryable' && item.routineId === routineId && item.scheduledAt === new Date(time).toISOString())?.slotStart) : undefined);
+      if (!Number.isFinite(retrySlot)) {
+        const pending = this.#retryByRoutine.get(routineId) ?? (this.dedupStore ? await this.dedupStore.locked(store => Object.values(store.items).find(item => item?.state === 'retryable' && item.routineId === routineId)) : undefined);
+        const pendingScheduled = pending ? Date.parse(pending.scheduledAt) : NaN;
+        if (Number.isFinite(pendingScheduled) && Number.isFinite(pending.slotStart) && time >= pendingScheduled && time - pendingScheduled < t.intervalMs - elapsedToleranceMs) retrySlot = pending.slotStart;
+      }
       if (Number.isFinite(retrySlot)) slotStart = retrySlot;
       const current = Math.floor(now / t.intervalMs) * t.intervalMs;
       const earlyWindow = (Number.isFinite(retrySlot) || slotStart === previousSlot + t.intervalMs) ? edgeWindow : driftMs;
@@ -84,9 +91,9 @@ export class RoutineRunner {
       const originalScheduled = existingClaim?.scheduledAt ?? this.#retryScheduled.get(key);
       if ((retryingSameSlot || existingClaim?.state === 'claimed') && typeof originalScheduled === 'string') canonicalScheduledAt = originalScheduled;
       const lastScheduled = this.#lastScheduled.get(routineId) ?? (this.dedupStore ? (await this.dedupStore.locked(store => store.items[`last:${routineId}`]?.scheduledAt ?? null)) : null);
-      const driftMs = Math.min(5000, Math.max(1, Math.floor(t.intervalMs / 10)));
+      const elapsedToleranceMs = Math.min(6000, Math.max(1, Math.floor(t.intervalMs / 10)));
       const existing = this.#firings.has(key) || (existingClaim && existingClaim.state !== 'retryable');
-      if (!existing && !retryingSameSlot && Number.isFinite(lastScheduled) && Date.parse(canonicalScheduledAt) - lastScheduled < t.intervalMs - driftMs) throw new TypeError('Schedule interval has not elapsed');
+      if (!existing && !retryingSameSlot && Number.isFinite(lastScheduled) && Date.parse(canonicalScheduledAt) - lastScheduled < t.intervalMs - elapsedToleranceMs) throw new TypeError('Schedule interval has not elapsed');
     }
     const base = { routineId, triggerType: t.type, triggerId: id, idempotencyKey: key };
     const runId = randomUUID(); const context = { runId, agentId: routine.agentId, useCase: routine.useCase ?? routine.purpose, actorType: 'system', systemActor: true, purpose: routine.purpose, subject: routine.subject, scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], workloadToken, tokenExpiresAt };
@@ -114,9 +121,13 @@ export class RoutineRunner {
     const nonce = this.#claimNonces.get(key);
     return this.dedupStore.locked(store => { const current = store.items[key]; if (!nonce || current?.nonce !== nonce) return false; store.items[key] = { ...current, ...value }; return true; }, true);
   }
+  #releaseExpired(record) {
+    if (record.kind === 'delegation' || record.toolName === 'agent.delegate') return;
+    this.runtime.dispatcher.releaseRun?.(record.runId);
+  }
   async #openTrigger(key) {
     if (!this.checkpointStore) return null;
-    const pending = (await this.checkpointStore.listPending()).find(item => item.toolName === 'routine.trigger' && item.toolArgs?.idempotencyKey === key);
+    const pending = (await this.checkpointStore.listPending({}, record => this.#releaseExpired(record))).find(item => item.toolName === 'routine.trigger' && item.toolArgs?.idempotencyKey === key);
     if (pending) return pending;
     const claim = this.dedupStore ? await this.dedupStore.locked(store => store.items[key] ?? null) : null;
     if (!claim?.checkpointId) return null;
@@ -152,6 +163,7 @@ export class RoutineRunner {
   }
   async #execute({ routine, base, context, event, refs, scheduledAt }) {
     this.#active.add(routine.routineId);
+    this.#retryByRoutine.delete(routine.routineId);
     let toolRan = false; let progressed = false;
     const nonce = this.#claimNonces.get(base.idempotencyKey);
     const heartbeat = this.dedupStore ? setInterval(() => { this.dedupStore.locked(store => { const current = store.items[base.idempotencyKey]; if (current?.state === 'claimed' && current.nonce === nonce) store.items[base.idempotencyKey] = { ...current, claimedAt: new Date().toISOString() }; }, true).catch(() => {}); }, 10000) : null;
@@ -170,11 +182,16 @@ export class RoutineRunner {
       await this.#setClaim(base.idempotencyKey, { state: 'completed', result: output }); return output;
     } catch {
       const retryable = !toolRan && !progressed;
-      if (retryable) { this.#retrySlots.add(base.idempotencyKey); if (scheduledAt) { this.#retryScheduled.set(base.idempotencyKey, scheduledAt); this.#retrySlotStarts.set(`${routine.routineId}:${scheduledAt}`, Date.parse(base.triggerId)); } } else { this.#retrySlots.delete(base.idempotencyKey); this.#retryScheduled.delete(base.idempotencyKey); if (scheduledAt) this.#retrySlotStarts.delete(`${routine.routineId}:${scheduledAt}`); }
+      if (retryable) { this.#retrySlots.add(base.idempotencyKey); if (scheduledAt) { this.#retryScheduled.set(base.idempotencyKey, scheduledAt); this.#retrySlotStarts.set(`${routine.routineId}:${scheduledAt}`, Date.parse(base.triggerId)); this.#retryByRoutine.set(routine.routineId, { scheduledAt, slotStart: Date.parse(base.triggerId) }); } } else { this.#retrySlots.delete(base.idempotencyKey); this.#retryScheduled.delete(base.idempotencyKey); if (scheduledAt) this.#retrySlotStarts.delete(`${routine.routineId}:${scheduledAt}`); }
       let owned;
       try { owned = await this.#setClaim(base.idempotencyKey, { state: retryable ? 'retryable' : 'completed', toolRan }); }
       catch (error) { if (!progressed && !toolRan) throw error; owned = false; }
-      return { ...base, ...refs, status: 'failed', reason: 'Routine execution failed', retryable: retryable && owned };
+      let effectiveRetryable = retryable && owned;
+      if (retryable && !owned && this.dedupStore) {
+        const current = await this.dedupStore.locked(store => store.items[base.idempotencyKey] ?? null);
+        effectiveRetryable = current ? current.toolRan !== true : true;
+      }
+      return { ...base, ...refs, status: 'failed', reason: 'Routine execution failed', retryable: effectiveRetryable };
     } finally {
       if (heartbeat) clearInterval(heartbeat);
       this.runtime.toolGuards?.delete(context.runId);
