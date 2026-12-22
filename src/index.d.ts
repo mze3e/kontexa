@@ -15,3 +15,6 @@ export * from './agui.js';
 export * from './gateway.js';
 export * from './dispatcher.js';
 export * from './runtime.js';
+
+export * from './checkpoints.js';
+export * from './approvals.js';

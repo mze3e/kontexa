@@ -32,3 +32,15 @@ test('doctor reports gateway reachability', async () => {
   const cli = (...args) => new Promise(resolve => { const child = spawn(process.execPath, ['bin/kontexa.js', 'doctor', ...args], { env: { ...process.env, KOGNITA_GATEWAY_URL: '' } }); let output = ''; child.stdout.on('data', d => output += d); child.stderr.on('data', d => output += d); child.on('close', code => resolve({ code, output })); });
   try { assert.equal((await cli('--gateway', s.url)).code, 0); assert.equal((await cli()).code, 1); } finally { await s.close(); } assert.equal((await cli('--gateway', s.url)).code, 1);
 });
+
+test('argument hashes are canonical for equivalent JSON objects', () => {
+  assert.equal(argumentsHash({ b: 2, a: { y: 1, x: 2 } }), argumentsHash({ a: { x: 2, y: 1 }, b: 2 }));
+  assert.notEqual(argumentsHash({ a: 1 }), argumentsHash({ a: 2 }));
+  assert.throws(() => argumentsHash({ value: undefined }));
+});
+
+test('gateway timeout includes a stalled response body', async () => {
+  const s = await server((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{'); });
+  try { await assert.rejects(new KognitaGatewayClient({ gatewayUrl: s.url, timeoutMs: 50 }).complete({ model: 'm', messages: [] })); }
+  finally { await s.close(); }
+});

@@ -31,5 +31,9 @@ export function references(data) {
 export async function request(url, options, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try { return await fetch(url, { ...options, signal: controller.signal, redirect: 'error' }); } finally { clearTimeout(timer); }
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal, redirect: 'error' });
+    const body = await response.arrayBuffer();
+    return new Response([204, 205, 304].includes(response.status) ? null : body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  } finally { clearTimeout(timer); }
 }

@@ -8,5 +8,6 @@ export declare class KognitaGatewayClient {
   constructor(config: { gatewayUrl: string; timeoutMs?: number });
   url: string; timeoutMs: number;
   complete(body: { model: string; messages: ModelMessage[]; [key: string]: unknown }, context?: RunContext): Promise<Completion>;
+  approvalRequest(approvalId: string | number, action: 'verify' | 'decision', body: unknown, context?: RunContext): Promise<Record<string, unknown>>;
   health(): Promise<true>;
 }

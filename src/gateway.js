@@ -18,6 +18,14 @@ export class KognitaGatewayClient {
       return data;
     } catch (cause) { throw new KognitaGatewayError('Kognita gateway request failed', { cause }); }
   }
+  async approvalRequest(approvalId, action, body, context = {}) {
+    if (!((typeof approvalId === 'string' && approvalId.trim()) || (typeof approvalId === 'number' && Number.isSafeInteger(approvalId) && approvalId >= 0)) || !['verify', 'decision'].includes(action)) throw new TypeError('Invalid approval request');
+    try {
+      const response = await request(`${this.url}/v1/approvals/${encodeURIComponent(approvalId)}/${action}`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders(context) }, body: JSON.stringify(body) }, this.timeoutMs);
+      if (!response.ok) throw new Error(`Gateway returned HTTP ${response.status}`);
+      return await response.json();
+    } catch (cause) { throw new KognitaGatewayError('Kognita approval request failed', { cause }); }
+  }
   async health() {
     try {
       let response = await request(`${this.url}/health`, {}, this.timeoutMs);
