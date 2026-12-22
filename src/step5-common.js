@@ -16,6 +16,6 @@ export async function decide(dispatcher, action, args, context) {
   if (!response.ok) throw new Error('Kognita decision failed');
   const data = await response.json(); const refs = references(data);
   const outcome = data.outcomes === undefined ? normalizeOutcome(data.outcome) : strongestOutcome([data.outcome, ...data.outcomes]);
-  return { ...refs, outcome, evolveBoundary: outcomeToBoundary(outcome) };
+  return { ...refs, outcome, evolveBoundary: outcomeToBoundary(outcome), ...(data.approvalId ?? data.approval?.approvalId ? { approvalId: data.approvalId ?? data.approval?.approvalId } : {}), ...(data.expiresAt ?? data.approval?.expiresAt ? { expiresAt: data.expiresAt ?? data.approval?.expiresAt } : {}) };
 }
-export function scrub(value, credential) { if (typeof value === 'string') return value.split(credential || '\0').join('[redacted]').replace(/Bearer\s+\S+/gi, 'Bearer [redacted]'); if (Array.isArray(value)) return value.map(x => scrub(x, credential)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k, /token|secret|password|credential|authorization|api.?key/i.test(k) ? '[redacted]' : scrub(v, credential)])); return value; }
+export function scrub(value, credential) { if (typeof value === 'string') return value.split(credential || '\0').join('[redacted]').replace(/\bBearer\s+[A-Za-z0-9._~+\/-]{16,}={0,2}/gi, 'Bearer [redacted]'); if (Array.isArray(value)) return value.map(x => scrub(x, credential)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k, /token|secret|password|credential|authorization|api.?key/i.test(k) ? '[redacted]' : scrub(v, credential)])); return value; }

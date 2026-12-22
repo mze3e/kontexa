@@ -21,6 +21,8 @@ export function contextHeaders(context = {}) {
       headers[header] = context[key];
     }
   }
+  for (const key of ['lineage', 'scopes', 'entitlements', 'permissions', 'skill']) if (context[key] !== undefined) headers[`X-Kognita-${key[0].toUpperCase()}${key.slice(1)}`] = JSON.stringify(context[key]);
+  if (context.lineage?.rootRunId) headers['X-Kognita-Root-Run-Id'] = context.lineage.rootRunId;
   return headers;
 }
 export function references(data) {

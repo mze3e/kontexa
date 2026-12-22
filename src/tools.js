@@ -55,6 +55,6 @@ export function registerGovernedTools(dispatcher, options) {
       } catch (error) { throw scrubSecrets(error, values); } }
     }
   };
-  for (const [name, handler] of Object.entries(handlers)) dispatcher.register(name, handler, p.profileHash);
+  for (const [name, handler] of Object.entries(handlers)) dispatcher.register(name, handler, p.profileHash, undefined, undefined, { rebind(profile) { const registrations = new Map(); registerGovernedTools({ register(toolName, toolHandler, profileHash, validate, normalize, binding) { registrations.set(toolName, { handler: toolHandler, profileHash, validate, normalize, ...binding }); } }, { ...options, profile }); return registrations.get(name); } });
   return definitions();
 }

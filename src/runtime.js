@@ -6,36 +6,62 @@ import { KognitaGatewayClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
 import { SkillRegistry } from './skills.js';
-import { scrub } from './step5-common.js';
+import { scrub, freeze } from './step5-common.js';
 const durableResume = Symbol('durableResume');
+const activeRuns = new WeakMap();
 export class GovernedRuntime {
   constructor(config) {
     rejectCredentials(Object.fromEntries(Object.entries(config ?? {}).filter(([key]) => !['gateway', 'dispatcher', 'events', 'hooks', 'checkpointStore', 'approvalAdapter'].includes(key))));
     validateManifest(config?.manifest);
     if (!(config.gateway instanceof KognitaGatewayClient) || !(config.dispatcher instanceof GovernedToolDispatcher)) throw new TypeError('Kognita gateway and dispatcher are required');
+    activeRuns.set(this, new Map());
     this.skillRegistry = config.skillRegistry; this.manifest = { ...config.manifest }; this.gateway = config.gateway; this.dispatcher = config.dispatcher;
     this.checkpointStore = config.checkpointStore; this.approvalAdapter = config.approvalAdapter ?? new GatewayApprovalAdapter(this.gateway);
     this.events = config.events ?? new EventStream();
     if (config.hooks?.onEvent) this.events.subscribe(config.hooks.onEvent);
   }
-  emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const event = createEvent(type, scrub(lineage ? { ...fields, lineage } : fields, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
-  async run({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, profileHash } = {}) {
+  getActiveRunHandle(runId) { return activeRuns.get(this).get(runId); }
+  emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const skill = this.activeSkills?.get(fields.runId); const event = createEvent(type, scrub({ ...fields, ...(lineage ? { lineage } : {}), ...(skill ? { skill } : {}) }, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
+  async run({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } = {}) {
     if (!Array.isArray(messages) || typeof model !== 'string' || !model) throw new TypeError('Messages and model are required');
     if (maxSteps !== undefined && (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > this.manifest.stepCap)) throw new TypeError('Invalid run step cap');
     if (allowedTools !== undefined && (!Array.isArray(allowedTools) || allowedTools.some(x => typeof x !== 'string'))) throw new TypeError('Invalid allowed tools');
+    let activeSkill;
     if (skill) {
       if (!(this.skillRegistry instanceof SkillRegistry)) throw new Error('Skill registry required');
-      const activated = await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, workloadToken, purpose, subject, scopes, entitlements }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher });
+      const activated = await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, workloadToken, purpose, subject, scopes, entitlements }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher, checkpointStore: this.checkpointStore });
+      if (activated.status === 'suspended') return activated;
       if (activated.status !== 'activated') throw new Error('Skill activation not allowed');
+      activeSkill = { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256, instructions: activated.skill.instructions, decisionId: activated.decisionId, evidenceId: activated.evidenceId, citations: activated.citations };
+      messages = [{ role: 'system', content: activated.skill.instructions }, ...messages];
       allowedTools = activated.skill.declaredTools.filter(name => this.dispatcher.handlers.has(name) && (!allowedTools || allowedTools.includes(name)));
+      for (const [current, declared] of [[scopes, activated.skill.declaredPermissions.scopes], [entitlements, activated.skill.declaredPermissions.entitlements]]) if (current && declared.some(value => !current.includes(value))) throw new Error('Skill exceeds run authority');
       scopes = activated.skill.declaredPermissions.scopes; entitlements = activated.skill.declaredPermissions.entitlements;
     }
     if (allowedTools) { const allowed = new Set(allowedTools.filter(name => this.dispatcher.handlers.has(name))); allowedTools = [...allowed]; if (tools !== undefined) tools = tools.filter(tool => allowed.has(tool?.function?.name)); }
-    const state = { maxSteps: maxSteps ?? this.manifest.stepCap, allowedTools: allowedTools === undefined ? undefined : [...allowedTools], messages: structuredClone(messages), model, ...(tools === undefined ? {} : { tools: structuredClone(tools) }), context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, ...(workloadToken ? { workloadToken } : {}), ...(purpose ? { purpose } : {}), ...(subject ? { subject } : {}), ...(location ? { location } : {}), ...(principalId ? { principalId } : {}), ...(profileHash ? { profileHash } : {}), ...(lineage ? { lineage: Object.freeze(structuredClone(lineage)) } : {}), ...(scopes ? { scopes: [...scopes] } : {}), ...(entitlements ? { entitlements: [...entitlements] } : {}) }, steps: 0 };
+    const state = { maxSteps: maxSteps ?? this.manifest.stepCap, allowedTools: allowedTools === undefined ? undefined : [...allowedTools], messages: structuredClone(messages), model, ...(tools === undefined ? {} : { tools: structuredClone(tools) }), context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, ...(workloadToken ? { workloadToken } : {}), ...(purpose ? { purpose } : {}), ...(subject ? { subject } : {}), ...(location ? { location } : {}), ...(principalId ? { principalId } : {}), ...(profileHash ? { profileHash } : {}), ...(lineage ? { lineage: Object.freeze(structuredClone(lineage)) } : {}), ...(rootRunId || lineage?.rootRunId ? { rootRunId: rootRunId ?? lineage.rootRunId } : {}), ...(activeSkill ? { skill: activeSkill } : {}), ...(scopes ? { scopes: [...scopes] } : {}), ...(entitlements ? { entitlements: [...entitlements] } : {}) }, steps: 0 };
+    if (sandboxProfile) state.sandboxProfile = structuredClone(sandboxProfile);
+    if (permissions !== undefined) { if (!Array.isArray(permissions) || permissions.some(value => typeof value !== 'string')) throw new TypeError('Invalid permissions'); state.context.permissions = [...permissions]; }
+    this.registerRun(state, { sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId });
     if (workloadToken) { this.credentials ??= new Map(); this.credentials.set(runId, workloadToken); }
+    if (activeSkill) { this.activeSkills ??= new Map(); this.activeSkills.set(runId, activeSkill); }
     if (lineage) { this.lineages ??= new Map(); this.lineages.set(runId, state.context.lineage); }
-    this.emit('RUN_STARTED', { runId, sessionId, ...(lineage ? { lineage: state.context.lineage } : {}) });
-    return this.loop(state);
+    try { this.emit('RUN_STARTED', { runId, sessionId, ...(lineage ? { lineage: state.context.lineage } : {}) }); return await this.loop(state); } finally { this.credentials?.delete(runId); this.lineages?.delete(runId); this.activeSkills?.delete(runId); activeRuns.get(this).delete(runId); }
+  }
+  registerRun(state, extra = {}) {
+    const runs = activeRuns.get(this); const id = state.context.runId;
+    if (runs.has(id)) throw new Error('Run already active');
+    let remaining = Math.max(0, state.maxSteps - state.steps);
+    const snapshot = freeze(structuredClone({ ...state.context, allowedTools: state.allowedTools, ...extra }));
+    let decisionId = extra.decisionId, evidenceId = extra.evidenceId;
+    const handle = Object.freeze({ ...snapshot, get decisionId() { return decisionId; }, get evidenceId() { return evidenceId; }, get remainingSteps() { return remaining; }, reserveSteps(count) {
+      if (runs.get(id) !== handle) throw new Error('Run handle is not active');
+      if (!Number.isSafeInteger(count) || count < 1 || remaining < count) throw new Error('Child step cap exceeded');
+      remaining -= count;
+    } });
+    state.updateReferences = refs => { decisionId = refs.decisionId; evidenceId = refs.evidenceId; };
+    runs.set(id, handle);
+    return handle;
   }
   async resumeFromCheckpoint(checkpointId, approvalTokenOrVerification, options = {}) {
     if (!this.checkpointStore) throw new Error('Checkpoint store is required');
@@ -67,7 +93,13 @@ export class GovernedRuntime {
     if (state.context.agentId !== this.manifest.agentId || state.context.useCase !== this.manifest.useCase || pending.agentId !== state.context.agentId || pending.runId !== state.context.runId || pending.toolName !== toolCall?.function?.name || pending.argumentsHash !== argumentsHash(JSON.parse(toolCall.function.arguments)) || !Number.isSafeInteger(state.steps) || state.steps < 1 || state.steps > this.manifest.stepCap || !Array.isArray(remainingCalls)) throw new Error('Checkpoint does not match run');
     if (pending.profileHash !== this.dispatcher.handlers.get(pending.toolName)?.profileHash) throw new Error('Checkpoint environment profile mismatch');
     checkResumeOptions(options, state.context);
+    if (!Number.isSafeInteger(state.maxSteps) || state.maxSteps < 1) throw new Error('Invalid checkpoint step cap');
+    state.maxSteps = Math.min(state.maxSteps, this.manifest.stepCap);
     if (options.workloadToken) state.context.workloadToken = options.workloadToken;
+    this.registerRun(state, { delegationDepth: state.context.lineage?.delegationDepth, rootRunId: state.context.rootRunId });
+    if (state.context.workloadToken) { this.credentials ??= new Map(); this.credentials.set(state.context.runId, state.context.workloadToken); }
+    if (state.context.skill) { this.activeSkills ??= new Map(); this.activeSkills.set(state.context.runId, state.context.skill); }
+    if (state.context.lineage) { this.lineages ??= new Map(); this.lineages.set(state.context.runId, state.context.lineage); }
     try {
       const result = await this.tool(state, toolCall, approval, options.beforeHandler, options.afterHandler);
       if (result.status === 'suspended') return await this.suspend(state, toolCall, remainingCalls, result);
@@ -76,10 +108,11 @@ export class GovernedRuntime {
         if (next.status === 'suspended') return await this.suspend(state, remainingCalls[i], remainingCalls.slice(i + 1), next);
       }
       return await this.loop(state);
-    } catch (error) { this.emit('RUN_ERROR', { runId: state.context.runId, message: error.message, ...errorRefs(error) }); throw error; }
+    } catch (error) { this.emit('RUN_ERROR', { runId: state.context.runId, message: error.message, ...errorRefs(error) }); throw error; } finally { this.credentials?.delete(state.context.runId); this.lineages?.delete(state.context.runId); this.activeSkills?.delete(state.context.runId); activeRuns.get(this).delete(state.context.runId); }
   }
   async suspend(state, toolCall, remainingCalls, result) {
-    const savedState = structuredClone(state); delete savedState.context.workloadToken;
+    const { updateReferences: _updateReferences, ...serializableState } = state;
+    const savedState = structuredClone(serializableState); delete savedState.context.workloadToken;
     const checkpoint = { pending: result.checkpoint, state: savedState, toolCall, remainingCalls };
     if (this.checkpointStore) {
       if (typeof result.checkpoint.approvalId !== 'string' || !result.checkpoint.approvalId) throw new Error('Missing Kognita approval ID');
@@ -89,14 +122,20 @@ export class GovernedRuntime {
       await this.checkpointStore.save(record);
     }
     const refs = eventRefs(result);
-    const eventCheckpoint = this.checkpointStore ? { checkpointId: checkpoint.checkpointId } : { checkpoint };
-    this.emit('APPROVAL_REQUIRED', { runId: state.context.runId, ...eventCheckpoint, ...refs });
+    const eventCheckpoint = this.checkpointStore ? { checkpointId: checkpoint.checkpointId } : {};
+    this.emit('APPROVAL_REQUIRED', { runId: state.context.runId, ...eventCheckpoint, approvalId: result.checkpoint.approvalId, argumentsHash: result.checkpoint.argumentsHash, ...refs });
     this.emit('RUN_SUSPENDED', { runId: state.context.runId, ...eventCheckpoint, ...refs });
     return { status: 'suspended', checkpoint, ...refs };
   }
   async tool(state, call, approval, beforeHandler, afterHandler) {
     if (!call?.id || !call.function?.name || typeof call.function.arguments !== 'string') throw new Error('Invalid tool call');
     if (state.allowedTools && !state.allowedTools.includes(call.function.name)) throw new Error('Tool outside run allowlist');
+    const definition = state.tools?.find(tool => tool?.function?.name === call.function.name)?.function;
+    const entry = this.dispatcher.handlers.get(call.function.name);
+    for (const [key, field] of [['requiredPermissions', 'permissions'], ['requiredScopes', 'scopes']]) {
+      const required = definition?.[key] ?? entry?.[key] ?? entry?.handler?.[key];
+      if (required !== undefined && (!Array.isArray(required) || !Array.isArray(state.context[field]) || required.some(value => !state.context[field].includes(value)))) throw new Error(`Tool ${field} denied`);
+    }
     let args; try { args = JSON.parse(call.function.arguments); } catch { const result = { status: 'executed', failed: true, result: { error: 'Invalid tool arguments' } }; this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, error: result.result }); state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result) }); return result; }
     let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler, onDecision: refs => {
       this.emit('TOOL_CALL_START', { runId: state.context.runId, toolCallId: call.id, toolName: call.function.name, ...refs });
@@ -111,10 +150,15 @@ export class GovernedRuntime {
   }
   async loop(state) {
     try {
-      while (state.steps < (state.maxSteps ?? this.manifest.stepCap)) {
+      if (!Number.isSafeInteger(state.maxSteps) || state.maxSteps < 1) throw new Error('Invalid checkpoint step cap');
+      state.maxSteps = Math.min(state.maxSteps, this.manifest.stepCap);
+      while (state.steps < Math.min(state.maxSteps, this.manifest.stepCap)) {
+        const handle = this.getActiveRunHandle(state.context.runId);
+        if (handle) { if (handle.remainingSteps < 1) throw new Error('Run step cap exceeded'); handle.reserveSteps(1); }
         state.steps++;
         const response = await this.gateway.complete({ model: state.model, messages: state.messages, ...(state.tools === undefined ? {} : { tools: state.tools }) }, state.context);
         const refs = { ...references(response), evolveBoundary: 'Always do' };
+        state.updateReferences?.(refs);
         const message = response.choices[0].message;
         state.messages.push(message);
         if (typeof message.content === 'string' && message.content) {
@@ -142,10 +186,10 @@ function checkResumeOptions(options, context) { for (const key of ['purpose', 's
 
 function approvalArguments(tool, args, workloadToken) {
   const sensitive = /secret|token|password|authorization|cookie|api.?key|private.?key|credential/i;
-  const clean = value => value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bBearer\s+[^\s"',;]+/gi, 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
+  const clean = value => value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+[A-Za-z0-9._~+\/-]{16,}={0,2}/gi, 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
   const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,safe(v,k)])); return typeof value === 'string' ? clean(value) : value; };
   if (tool === 'propose') { const payload = JSON.stringify(safe(args.payload)); return { kind: args.kind, payloadBytes: Buffer.byteLength(JSON.stringify(args.payload)), payloadPreview: payload.slice(0, 8192), truncated: payload.length > 8192 }; }
-  if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bBearer\s+[^\s"',;]+/gi, 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
+  if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+[A-Za-z0-9._~+\/-]{16,}={0,2}/gi, 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
   if (tool === 'shell_execute' || tool === 'shell_exec') { const { secrets, ...rest } = args; return { ...safe(rest), ...(secrets ? { secrets: Object.fromEntries(Object.entries(secrets).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   if (tool === 'browser_fetch') { const { headers, secretHeaders, ...rest } = args; return { ...safe(rest), ...(headers ? { headerNames: Object.keys(headers) } : {}), ...(secretHeaders ? { secretHeaders: Object.fromEntries(Object.entries(secretHeaders).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   return safe(args);

@@ -42,16 +42,31 @@ function citations(result) {
   return found;
 }
 function governanceOutcome(value, status) {
-  const values = [value, value?.governance, value?.data, value?.error?.data, value?.result, value?.result?.structuredContent];
-  for (const item of value?.result?.content ?? []) if (item?.type === 'text' && typeof item.text === 'string') { try { const parsed = JSON.parse(item.text); values.push(parsed, parsed?.governance, parsed?.data, parsed?.error?.data); } catch {} }
-  const source = values.find(item => ['outcome', 'decision', 'status'].some(key => ['DENY', 'ESCALATE', 'HUMAN_APPROVAL'].includes(item?.[key])));
-  const outcome = (source && ['outcome', 'decision', 'status'].map(key => source[key]).find(x => ['DENY', 'ESCALATE', 'HUMAN_APPROVAL'].includes(x))) ?? ({ 403: 'DENY', 409: 'ESCALATE', 202: 'HUMAN_APPROVAL' })[status];
-  if (outcome) { const error = new Error(`Tool ${outcome.toLowerCase()}`); error.governanceOutcome = outcome; error.approvalId = source?.approvalId ?? value?.approvalId ?? value?.result?.approvalId ?? value?.error?.data?.approvalId ?? value?.result?.structuredContent?.approvalId; throw error; }
+  const explicitEnvelopes = [value?.governance, value?.result?.governance, value?.result?.structuredContent?.governance, value?.error?.data?.governance].filter(Boolean);
+  const envelopes = [...explicitEnvelopes];
+  for (const item of value?.result?.content ?? []) if (item?.type === 'text' && typeof item.text === 'string') { try { const parsed = JSON.parse(item.text); if (parsed?.governance) { explicitEnvelopes.push(parsed.governance); envelopes.push(parsed.governance); } envelopes.push(parsed); } catch {} }
+  // Legacy proxy responses place the outcome directly on these objects.
+  envelopes.push(value, value?.result, value?.result?.structuredContent, value?.error?.data);
+  const order = ['DENY', 'ESCALATE', 'HUMAN_APPROVAL', 'ALLOW'];
+  const found = [];
+  for (const source of envelopes) for (const key of ['outcome', 'decision', ...(source?.status !== undefined && (explicitEnvelopes.includes(source) || (typeof source.status === 'string' && order.includes(source.status.toUpperCase()))) ? ['status'] : [])]) if (source?.[key] !== undefined) {
+    const outcome = typeof source[key] === 'string' ? source[key].trim().toUpperCase() : '';
+    found.push({ source, outcome: order.includes(outcome) ? outcome : 'DENY' });
+  }
+  const httpOutcome = ({ 403: 'DENY', 409: 'ESCALATE', 202: 'HUMAN_APPROVAL' })[status];
+  if (httpOutcome) found.push({ source: value, outcome: httpOutcome });
+  found.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
+  const selected = found[0];
+  if (selected && selected.outcome !== 'ALLOW') {
+    const error = new Error(`Tool ${selected.outcome.toLowerCase()}`); error.governanceOutcome = selected.outcome;
+    for (const key of ['approvalId', 'decisionId', 'evidenceId', 'expiresAt']) error[key] = selected.source?.[key] ?? value?.[key];
+    throw error;
+  }
 }
 export class KognosClient {
   constructor({ dispatcher, proxyUrl, profile, trustedProxyOrigins = [], fetch: fetcher = globalThis.fetch }) {
     if (!(dispatcher instanceof GovernedToolDispatcher) || typeof fetcher !== 'function') throw new TypeError('Dispatcher and fetch required');
-    this.dispatcher = dispatcher; this.profile = createEnvironmentProfile(profile); const url = validateEgressUrl(proxyUrl, this.profile); if (url.search || url.hash || ![new URL(dispatcher.url).origin, ...trustedProxyOrigins.map(origin => new URL(origin).origin)].includes(url.origin)) throw new Error('Untrusted proxy URL'); this.proxyUrl = url.href; this.profileHash = createHash('sha256').update(JSON.stringify([this.profile.profileHash, url.origin + url.pathname])).digest('hex'); this.fetch = fetcher; this.sessionId = undefined;
+    this.dispatcher = dispatcher; this.profile = createEnvironmentProfile(profile); const url = validateEgressUrl(proxyUrl, this.profile); if (url.search || url.hash || ![new URL(dispatcher.url).origin, ...trustedProxyOrigins.map(origin => new URL(origin).origin)].includes(url.origin)) throw new Error('Untrusted proxy URL'); this.proxyUrl = url.href; this.profileHash = createHash('sha256').update(JSON.stringify([this.profile.profileHash, url.origin + url.pathname])).digest('hex'); this.fetch = fetcher; this.sessions = new Map();
   }
   async call(toolName, args, context, approval) {
     if (!FIRM_BRAIN_TOOLS.includes(toolName)) throw new Error('Tool is not allowed');
@@ -63,7 +78,7 @@ export class KognosClient {
     for (const name of FIRM_BRAIN_TOOLS) this.dispatcher.register(name, (args, context) => this.#invoke(name, args, context), this.profileHash, (args, context) => {
       if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
       validateArgs(name, args, context, this.profile.maxFileBytes);
-    });
+    }, (args, context) => name === 'get_context_pack' && args.purpose === undefined ? { ...args, purpose: context.purpose } : args, { bindingType: 'remote' });
   }
   proposeMemory(kind, payload, context, approval) { return this.call('propose', { kind, payload }, context, approval); }
   async #invoke(toolName, args, context) {
@@ -73,8 +88,8 @@ export class KognosClient {
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('MCP request timed out')); }, this.profile.timeoutMs); });
     try {
       return await Promise.race([timeout, (async () => {
-        const id = randomUUID(); const meta = Object.fromEntries(['runId', 'sessionId', 'agentId', 'subject', 'purpose', 'location', 'principalId'].filter(k => context[k] !== undefined).map(k => [k, context[k]])); for (const key of ['decisionId', 'evidenceId', 'argumentsHash', 'approvalId', 'idempotencyKey']) if (context.governance?.[key] !== undefined) meta[key] = context.governance[key]; const callArgs = toolName === 'get_context_pack' ? { ...args, purpose: context.purpose } : args; const response = await this.fetch(url.href, { method: 'POST', redirect: 'error', signal: controller.signal, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION, ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}), ...contextHeaders({ ...context, workloadToken: undefined }), Authorization: `Bearer ${context.workloadToken}`, 'X-Kognita-Purpose': context.purpose }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: callArgs, _meta: meta } }) });
-        const session = response.headers.get('mcp-session-id'); if (session) this.sessionId = session;
+        const id = randomUUID(); const meta = Object.fromEntries(['runId', 'sessionId', 'agentId', 'subject', 'purpose', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions'].filter(k => context[k] !== undefined).map(k => [k, context[k]])); if (context.lineage?.rootRunId) meta.rootRunId = context.lineage.rootRunId; for (const key of ['decisionId', 'evidenceId', 'argumentsHash', 'approvalId', 'idempotencyKey']) if (context.governance?.[key] !== undefined) meta[key] = context.governance[key]; const callArgs = args; const sessionKey = JSON.stringify([context.runId, context.agentId, context.principalId ?? null]); const sessionId = this.sessions.get(sessionKey); const response = await this.fetch(url.href, { method: 'POST', redirect: 'error', signal: controller.signal, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION, ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}), ...contextHeaders({ ...context, workloadToken: undefined }), Authorization: `Bearer ${context.workloadToken}`, 'X-Kognita-Purpose': context.purpose }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: callArgs, _meta: meta } }) });
+        if (response.status === 404) this.sessions.delete(sessionKey); else { const session = response.headers.get('mcp-session-id'); if (session) this.sessions.set(sessionKey, session); }
         let size = 0; const chunks = []; if (response.body) for await (const chunk of response.body) { size += chunk.length; if (size > this.profile.maxOutputBytes) throw new Error('MCP response exceeds limit'); chunks.push(Buffer.from(chunk)); }
         let data; const raw = Buffer.concat(chunks).toString('utf8'); try { if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) { const messages = raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(JSON.parse); data = messages.find(message => message.id === id); } else data = JSON.parse(raw); } catch { governanceOutcome(undefined, response.status); throw new Error('Invalid MCP response'); } governanceOutcome(data, response.status); if (!response.ok) throw new Error('MCP request failed');
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result') || data.result?.isError) throw new Error('MCP request failed');

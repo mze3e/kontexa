@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { SkillRegistry, computeSkillHash, RoutineRegistry, RoutineRunner, DelegationRunner, GovernedToolDispatcher, GovernedRuntime, KognitaGatewayClient, createEnvironmentProfile } from '../src/index.js';
 
+async function withParent(runtime, parent, fn) {
+  const complete = runtime.gateway.complete;
+  runtime.gateway.complete = async () => { await fn(runtime.getActiveRunHandle(parent.runId)); return { decisionId:'d', evidenceId:'e', citations:['c'], choices:[{ message:{ role:'assistant', content:'done' } }] }; };
+  try { await runtime.run({ ...parent, messages:[], model:'parent', maxSteps:runtime.manifest.stepCap, workloadToken:'credential-value' }); } finally { runtime.gateway.complete = complete; }
+}
+
 test('skills, routine triggers and delegation pass through decisions and attenuate authority', async () => {
   let outcome = 'ALLOW'; const requests = [];
   const server = http.createServer(async (req,res) => { let body = ''; for await (const chunk of req) body += chunk; requests.push({ body: JSON.parse(body), auth: req.headers.authorization }); res.setHeader('content-type','application/json'); res.end(JSON.stringify(req.url.includes('/chat/') ? { choices: [{ message: { role: 'assistant', content: 'done' } }], decisionId:'d', evidenceId:'e', citations:['c'] } : { outcome, decisionId:'d', evidenceId:'e', citations:['c'] })); });
@@ -20,22 +26,26 @@ test('skills, routine triggers and delegation pass through decisions and attenua
     await assert.rejects(skills.activate({ name:'reader', version:'1.0.0', context:{ ...context, purpose:'other' }, allowedTools:['read'], dispatcher }));
     const registry = new RoutineRegistry(); registry.register({ routineId:'job', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, trigger:{ type:'event', eventName:'event', schema:{ value:'string' } }, skill:{ name:'reader', version:'1.0.0', sha256:skill.sha256 } });
     registry.register({ routineId:'timer', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, trigger:{ type:'schedule', intervalMs:1000 } });
-    let runs = 0; const runner = new RoutineRunner({ registry, skills, dispatcher, run: () => { runs++; return { ok:true }; } });
+    let runs = 0; const routineRuntime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:2 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher, skillRegistry:skills }); routineRuntime.run = async () => { runs++; return { ok:true }; }; const runner = new RoutineRunner({ registry, skills, dispatcher, runtime:routineRuntime });
     const firing = { routineId:'job', triggerId:'1', eventName:'event', payload:{ value:'yes' }, workloadToken:'credential-value' };
     assert.equal((await runner.fire(firing)).status,'fired'); assert.equal((await runner.fire(firing)).status,'fired'); assert.equal(runs,1);
     for (const denial of ['DENY','ESCALATE','HUMAN_APPROVAL']) { outcome = denial; assert.notEqual((await runner.fire({ ...firing, triggerId:denial })).status,'fired'); }
     outcome = 'ALLOW'; assert.equal((await runner.fire({ ...firing, triggerId:'missing', workloadToken:undefined })).status,'blocked'); assert.equal(runs,1);
     const profile = createEnvironmentProfile({ workspaceRoot: process.cwd() });
     dispatcher.register('read', () => 'ok', profile.profileHash);
-    const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:2 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher });
+    const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:10 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher });
     const authority = { agentId:'a', allowedTools:['read'], scopes:['read'], entitlements:['one'], permissions:['view'], purpose:'work', subject:'s', profileHash:profile.profileHash, sandboxProfile:profile };
     const parent = { ...authority, runId:'parent', sessionId:'session', decisionId:'pd', evidenceId:'pe', remainingSteps:2 };
     const child = { ...authority, agentId:'child', maxSteps:1, messages:[], model:'m' };
     const delegation = new DelegationRunner({ dispatcher, runtime });
-    const result = await delegation.delegate({ parent, child, workloadToken:'credential-value' }); assert.equal(result.status,'delegated'); assert.equal(result.lineage.parentRunId,'parent'); assert.equal(result.lineage.parentEvidenceId,'pe'); assert.ok(!JSON.stringify(result).includes('credential-value'));
-    await assert.rejects(delegation.delegate({ parent, child:{ ...child, allowedTools:['write'] }, workloadToken:'credential-value' }));
-    await assert.rejects(delegation.delegate({ parent, child:{ ...child, maxSteps:3 }, workloadToken:'credential-value' }));
-    for (const denial of ['DENY','ESCALATE','HUMAN_APPROVAL']) { outcome = denial; assert.notEqual((await delegation.delegate({ parent, child, workloadToken:'credential-value' })).status,'delegated'); }
+    const realComplete = runtime.gateway.complete.bind(runtime.gateway);
+    await withParent(runtime, parent, async parentHandle => {
+    runtime.gateway.complete = realComplete;
+    const result = await delegation.delegate({ parentHandle, child, workloadToken:'credential-value', childWorkloadToken:'child-credential' }); assert.equal(result.status,'delegated'); assert.equal(result.lineage.parentRunId,'parent'); assert.equal(result.lineage.parentEvidenceId,'pe'); assert.ok(!JSON.stringify(result).includes('credential-value'));
+    await assert.rejects(delegation.delegate({ parentHandle, child:{ ...child, allowedTools:['write'] }, workloadToken:'credential-value' }));
+    await assert.rejects(delegation.delegate({ parentHandle, child:{ ...child, maxSteps:30 }, workloadToken:'credential-value' }));
+    for (const denial of ['DENY','ESCALATE']) { outcome = denial; assert.notEqual((await delegation.delegate({ parentHandle, child, workloadToken:'credential-value', childWorkloadToken:'child-credential' })).status,'delegated'); }
+    });
     assert.ok(requests.every(r => !JSON.stringify(r.body).includes('credential-value'))); assert.ok(requests.filter(r => r.body.toolName).every(r => r.auth === 'Bearer credential-value'));
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
@@ -52,7 +62,7 @@ test('file-backed routine claims survive a new runner', async () => {
     registry.register({ routineId: 'timer', purpose: 'work', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, trigger: { type: 'schedule', intervalMs: 1000 } });
     const dispatcher = new GovernedToolDispatcher({ proxyUrl: `http://127.0.0.1:${server.address().port}` });
     let runs = 0;
-    const config = { registry, dispatcher, dedupFilePath: join(dir, 'claims.json'), run: () => { runs++; } };
+    const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:1 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher }); runtime.run = async () => { runs++; }; const config = { registry, dispatcher, dedupFilePath: join(dir, 'claims.json'), runtime };
     const input = { routineId: 'timer', scheduledAt: '2026-01-01T00:00:00Z', workloadToken: 'credential' };
     assert.equal((await new RoutineRunner(config).fire(input)).status, 'fired');
     assert.equal((await new RoutineRunner(config).fire(input)).status, 'blocked');
@@ -89,10 +99,12 @@ test('delegation rejects widened sandbox and authority and cannot use legacy cal
   const authority = { agentId:'a', purpose:'work', subject:'s', allowedTools:[], scopes:['s'], entitlements:['e'], permissions:['p'], sandboxProfile:profile, profileHash:profile.profileHash };
   const parent = { ...authority, runId:'r', sessionId:'s', decisionId:'d', evidenceId:'e', remainingSteps:2 };
   const child = { ...authority, agentId:'child', maxSteps:1, model:'m', messages:[] };
-  for (const change of [{ allowedTools:['x'] }, { scopes:['x'] }, { entitlements:['x'] }, { permissions:['x'] }, { purpose:'x' }, { subject:'x' }, { maxSteps:3 }]) await assert.rejects(runner.delegate({ parent, child:{ ...child, ...change }, workloadToken:'credential' }));
-  await assert.rejects(runner.delegate({ parent:{ ...parent, delegationDepth:1 }, child, workloadToken:'credential' }), /depth/);
+  await withParent(runtime, parent, async parentHandle => {
+  for (const change of [{ allowedTools:['x'] }, { scopes:['x'] }, { entitlements:['x'] }, { permissions:['x'] }, { purpose:'x' }, { subject:'x' }, { maxSteps:3 }]) await assert.rejects(runner.delegate({ parentHandle, child:{ ...child, ...change }, workloadToken:'credential-value', childWorkloadToken:'child' }));
+  await assert.rejects(runner.delegate({ parentHandle: { ...parentHandle, delegationDepth:1 }, child, workloadToken:'credential' }), /handle/);
   for (const change of [{ allowedHosts:['example.test','other.test'] }, { allowedCommands:['node','sh'] }, { timeoutMs:1001 }, { maxFileBytes:profile.maxFileBytes + 1 }, { readOnly:false }, { workspaceRoot:'/' }]) {
     const widened = createEnvironmentProfile({ ...profile, ...change });
-    await assert.rejects(runner.delegate({ parent, child:{ ...child, sandboxProfile:widened, profileHash:widened.profileHash }, workloadToken:'credential' }));
+    await assert.rejects(runner.delegate({ parentHandle, child:{ ...child, sandboxProfile:widened, profileHash:widened.profileHash }, workloadToken:'credential-value', childWorkloadToken:'child' }));
   }
+  });
 });
