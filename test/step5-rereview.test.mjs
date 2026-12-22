@@ -378,6 +378,28 @@ test('smaller issues: missing store, denied routine approval, and denied delegat
   });
 });
 
+test('restricted child tools keep registered permission requirements', async t => {
+  let executed = false;
+  const url = await listen(t, async (req, res) => {
+    for await (const chunk of req) void chunk;
+    res.end(JSON.stringify(req.url.includes('/chat/') ? { ...refs, choices: [{ message: { role: 'assistant', tool_calls: [{ id: 'c', function: { name: 'admin_tool', arguments: '{}' } }] } }] } : { ...refs, outcome: 'ALLOW' }));
+  });
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const handler = () => { executed = true; return 'ok'; };
+  handler.requiredPermissions = ['admin'];
+  const profile = createEnvironmentProfile({ workspaceRoot: process.cwd() });
+  dispatcher.register('admin_tool', handler, profile.profileHash);
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  const authority = { purpose: 'research', subject: 's', allowedTools: ['admin_tool'], scopes: [], entitlements: [], permissions: [], sandboxProfile: profile, profileHash: profile.profileHash };
+  const parent = { ...authority, runId: 'perm-run', sessionId: 's', decisionId: 'd', evidenceId: 'e' };
+  const child = { ...authority, agentId: 'child', maxSteps: 1, messages: [], model: 'm' };
+  const runner = new DelegationRunner({ dispatcher, runtime });
+  await gatewayForParent(runtime, parent, async handle => {
+    await assert.rejects(runner.delegate({ parentHandle: handle, child, workloadToken: 'parent-token', childWorkloadToken: 'child-token' }), /denied/);
+  });
+  assert.equal(executed, false);
+});
+
 test('smaller issues: purge, deny, bearer prose, and closed delegation checkpoints', async () => {
   const store = new InMemoryCheckpointStore();
   await store.save({ kind: 'delegation', checkpointId: 'd1', parent: { agentId: 'p' }, child: { messages: [{ role: 'user', content: 'secret prompt' }], model: 'm' }, lineage: {}, runId: 'r', approvalId: 'a', decisionId: 'd', evidenceId: 'e', status: 'pending', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), expiresAt: null });

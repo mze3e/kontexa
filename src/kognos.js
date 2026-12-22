@@ -73,8 +73,8 @@ function collectLegacy(source, found) {
 function governanceOutcome(value, status) {
   const found = [];
   for (const envelope of [value?.governance, value?.result?.governance, value?.result?.structuredContent?.governance, value?.error?.data?.governance, value?._meta?.governance, value?.result?._meta?.governance]) collectEnvelope(envelope, found, value);
-  const legacy = [value, value?.result, value?.result?.structuredContent, value?.error?.data];
-  for (const item of value?.result?.content ?? []) if (item?.type === 'text' && typeof item.text === 'string') { try { const parsed = JSON.parse(item.text); if (parsed?.governance !== undefined) collectEnvelope(parsed.governance, found, parsed); legacy.push(parsed); } catch {} }
+  const legacy = [value, value?.result, value?.result?.structuredContent, value?.error?.data, value?.data];
+  for (const item of value?.result?.content ?? []) if (item?.type === 'text' && typeof item.text === 'string') { try { const parsed = JSON.parse(item.text); if (parsed?.governance !== undefined) collectEnvelope(parsed.governance, found, parsed); legacy.push(parsed, parsed?.data, parsed?.error?.data); } catch {} }
   for (const source of legacy) collectLegacy(source, found);
   const httpOutcome = ({ 403: 'DENY', 409: 'ESCALATE', 202: 'HUMAN_APPROVAL' })[status];
   if (httpOutcome) found.push({ source: value, outcome: httpOutcome });
@@ -82,7 +82,7 @@ function governanceOutcome(value, status) {
   const selected = found[0];
   if (selected && selected.outcome !== 'ALLOW') {
     const error = new Error(`Tool ${selected.outcome.toLowerCase()}`); error.governanceOutcome = selected.outcome;
-    for (const key of ['approvalId', 'decisionId', 'evidenceId', 'expiresAt']) error[key] = selected.source?.[key] ?? value?.[key];
+    for (const key of ['approvalId', 'decisionId', 'evidenceId', 'expiresAt']) error[key] = selected.source?.[key] ?? value?.[key] ?? value?.result?.[key] ?? value?.error?.data?.[key] ?? value?.result?.structuredContent?.[key];
     throw error;
   }
 }

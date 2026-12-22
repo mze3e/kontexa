@@ -81,7 +81,7 @@ export class DelegationRunner {
       if (!entry) throw new Error('Child tool is not registered');
       if (entry.bindingType !== 'remote' && entry.profileHash !== child.profileHash && entry.rebind) entry = entry.rebind(child.sandboxProfile);
       if (!entry || (entry.bindingType !== 'remote' && entry.profileHash !== child.profileHash)) throw new Error('Child tool sandbox profile mismatch');
-      restricted.register(name, entry.handler, entry.profileHash, entry.validate, entry.normalize, { ...(entry.bindingType ? { bindingType: entry.bindingType } : {}), ...(entry.rebind ? { rebind: entry.rebind } : {}) });
+      restricted.register(name, entry.handler, entry.profileHash, entry.validate, entry.normalize, { ...(entry.bindingType ? { bindingType: entry.bindingType } : {}), ...(entry.rebind ? { rebind: entry.rebind } : {}), ...(entry.requiredPermissions ? { requiredPermissions: entry.requiredPermissions } : {}), ...(entry.requiredScopes ? { requiredScopes: entry.requiredScopes } : {}) });
     }
     return restricted;
   }

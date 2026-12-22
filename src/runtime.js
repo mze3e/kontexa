@@ -30,7 +30,7 @@ export class GovernedRuntime {
     if (skill) {
       if (!(this.skillRegistry instanceof SkillRegistry)) throw new Error('Skill registry required');
       if (typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256)) throw new Error('Skill hash required');
-      const activated = skill.activated ? skill : await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, workloadToken, purpose, subject, location, principalId, scopes, entitlements, ...(lineage ? { lineage } : {}) }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher, checkpointStore: this.checkpointStore, continuation: { messages, model, tools, sessionId, runId, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } });
+      const activated = skill.activated ? skill : await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, workloadToken, purpose, subject, location, principalId, scopes: scopes ?? [], entitlements: entitlements ?? [], ...(lineage ? { lineage } : {}) }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher, checkpointStore: this.checkpointStore, continuation: { messages, model, tools, sessionId, runId, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } });
       if (activated.status === 'suspended') return activated;
       if (activated.status !== 'activated') throw new Error('Skill activation not allowed');
       activeSkill = { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256, instructions: activated.skill.instructions, decisionId: activated.decisionId, evidenceId: activated.evidenceId, citations: activated.citations };
@@ -154,7 +154,7 @@ export class GovernedRuntime {
     const entry = this.dispatcher.handlers.get(call.function.name);
     for (const [key, field] of [['requiredPermissions', 'permissions'], ['requiredScopes', 'scopes']]) {
       const required = entry?.[key] ?? entry?.handler?.[key];
-      if (required !== undefined && (!Array.isArray(required) || !Array.isArray(state.context[field]) || required.some(value => !state.context[field].includes(value)))) throw new Error(`Tool ${field} denied`);
+      if (required !== undefined && (!Array.isArray(required) || required.some(value => !(state.context[field] ?? []).includes(value)))) throw new Error(`Tool ${field} denied`);
     }
     let args; try { args = JSON.parse(call.function.arguments); } catch { const result = { status: 'executed', failed: true, result: { error: 'Invalid tool arguments' } }; this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, error: result.result }); state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result) }); return result; }
     let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler, onDecision: refs => {
