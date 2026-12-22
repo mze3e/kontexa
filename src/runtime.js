@@ -17,9 +17,9 @@ export class GovernedRuntime {
     if (config.hooks?.onEvent) this.events.subscribe(config.hooks.onEvent);
   }
   emit(type, fields) { const event = createEvent(type, fields); this.events.emit(event); return event; }
-  async run({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken } = {}) {
+  async run({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId } = {}) {
     if (!Array.isArray(messages) || typeof model !== 'string' || !model) throw new TypeError('Messages and model are required');
-    const state = { messages: structuredClone(messages), model, ...(tools === undefined ? {} : { tools: structuredClone(tools) }), context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, ...(workloadToken ? { workloadToken } : {}) }, steps: 0 };
+    const state = { messages: structuredClone(messages), model, ...(tools === undefined ? {} : { tools: structuredClone(tools) }), context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, ...(workloadToken ? { workloadToken } : {}), ...(purpose ? { purpose } : {}), ...(subject ? { subject } : {}), ...(location ? { location } : {}), ...(principalId ? { principalId } : {}) }, steps: 0 };
     this.emit('RUN_STARTED', { runId, sessionId });
     return this.loop(state);
   }
@@ -86,7 +86,7 @@ export class GovernedRuntime {
       this.emit('TOOL_CALL_ARGS', { runId: state.context.runId, toolCallId: call.id, args: structuredClone(args), ...refs });
     } }); } catch (error) { if (!error.handlerFailed) throw error; result = { status: 'executed', failed: true, result: { error: error.message, ...eventRefs(error) }, ...eventRefs(error) }; }
     if (result.status === 'executed') {
-      this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, ...(result.failed ? { error: result.result } : {}), ...eventRefs(result) });
+      this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, ...(result.failed ? { error: result.result } : {}), ...eventRefs(result), ...(Array.isArray(result.result?.citations) ? { citations: result.result.citations } : {}) });
       state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result) ?? 'null' });
     }
     return result;
@@ -123,6 +123,7 @@ function errorRefs(error) { return error.decisionId ? eventRefs(error) : {}; }
 function approvalArguments(tool, args) {
   const sensitive = /secret|token|password|authorization|cookie|api.?key|private.?key|credential/i;
   const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,safe(v,k)])); return value; };
+  if (tool === 'propose') { const payload = JSON.stringify(safe(args.payload)); return { kind: args.kind, payloadBytes: Buffer.byteLength(payload), payloadPreview: payload.slice(0, 200) }; }
   if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bBearer\s+[^\s"',;]+/gi, 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: preview.slice(0, 200), contentHash: createHash('sha256').update(content).digest('hex') }; }
   if (tool === 'shell_execute' || tool === 'shell_exec') { const { secrets, ...rest } = args; return { ...safe(rest), ...(secrets ? { secrets: Object.fromEntries(Object.entries(secrets).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   if (tool === 'browser_fetch') { const { headers, secretHeaders, ...rest } = args; return { ...safe(rest), ...(headers ? { headerNames: Object.keys(headers) } : {}), ...(secretHeaders ? { secretHeaders: Object.fromEntries(Object.entries(secretHeaders).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }

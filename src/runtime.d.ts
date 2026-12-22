@@ -11,7 +11,7 @@ export declare class GovernedRuntime {
   constructor(config: { manifest: AgentManifest; gateway: KognitaGatewayClient; dispatcher: GovernedToolDispatcher; events?: EventStream; checkpointStore?: CheckpointStore; approvalAdapter?: import('./approvals.js').ApprovalAdapter; hooks?: { onEvent?: (event: import('./agui.js').AGUIEvent) => void } });
   manifest: AgentManifest; gateway: KognitaGatewayClient; dispatcher: GovernedToolDispatcher; events: EventStream;
   emit(type: import('./agui.js').EventType, fields: Record<string, unknown>): import('./agui.js').AGUIEvent;
-  run(input: { messages: ModelMessage[]; model: string; tools?: unknown[]; sessionId?: string; runId?: string; workloadToken?: string }): Promise<RunResult>;
-  resumeFromCheckpoint(checkpointId: string, approvalTokenOrVerification: unknown, options?: { workloadToken?: string }): Promise<RunResult>;
-  resume(checkpoint: Checkpoint, approval: ApprovalDecision, options?: { workloadToken?: string }): Promise<RunResult>;
+  run(input: { messages: ModelMessage[]; model: string; tools?: unknown[]; sessionId?: string; runId?: string; workloadToken?: string; purpose?: string; subject?: string; location?: string; principalId?: string }): Promise<RunResult>;
+  resumeFromCheckpoint(checkpointId: string, approvalTokenOrVerification: unknown, options?: { workloadToken?: string; purpose?: string; subject?: string; location?: string; principalId?: string }): Promise<RunResult>;
+  resume(checkpoint: Checkpoint, approval: ApprovalDecision, options?: { workloadToken?: string; purpose?: string; subject?: string; location?: string; principalId?: string }): Promise<RunResult>;
 }

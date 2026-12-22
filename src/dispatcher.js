@@ -19,9 +19,10 @@ export class GovernedToolDispatcher {
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new TypeError('Invalid timeout');
     this.handlers = new Map();
   }
-  register(name, handler, profileHash) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); if (this.handlers.has(name)) throw new Error('Duplicate tool registration'); this.handlers.set(name, { handler, profileHash }); }
+  register(name, handler, profileHash, validate) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); if (this.handlers.has(name)) throw new Error('Duplicate tool registration'); this.handlers.set(name, { handler, profileHash, validate }); }
   async dispatch({ toolName, args, context, approval, onDecision, beforeHandler }) {
     if (typeof toolName !== 'string' || !toolName || !context?.agentId || !context?.runId) throw new GovernedToolError('Tool and run identity are required');
+    this.handlers.get(toolName)?.validate?.(args, context);
     let hash;
     try { args = structuredClone(args); hash = argumentsHash(args); const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } }; freeze(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { cause }); }
     const profileHash = this.handlers.get(toolName)?.profileHash;

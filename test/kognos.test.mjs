@@ -1,0 +1,130 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { GovernedToolDispatcher, KognosClient, registerKognosTools, FIRM_BRAIN_TOOLS } from '../src/index.js';
+
+test('Firm Brain tools pass through decision and MCP proxy', async t => {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const part of req) body += part;
+    const data = JSON.parse(body); calls.push([req.url, data]); res.setHeader('content-type', 'application/json');
+    if (req.url === '/v1/decide') res.end(JSON.stringify({ outcome: 'ALLOW', decisionId: 'd', evidenceId: 'e', citations: ['e'] }));
+    else res.end(JSON.stringify({ jsonrpc: '2.0', id: data.id, result: { citations: [{ ref: 'r' }], text: 'answer' } }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const options = { proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true } };
+  const defs = registerKognosTools(dispatcher, options);
+  assert.deepEqual(defs.map(d => d.function.name), FIRM_BRAIN_TOOLS);
+  assert.ok(defs.every(d => d.type === 'function' && Array.isArray(d.function.parameters.required)));
+  const client = new KognosClient({ dispatcher, ...options });
+  const context = { agentId: 'a', runId: 'r', purpose: 'research', workloadToken: 'credential-value' };
+  for (const name of FIRM_BRAIN_TOOLS) {
+    const args = name === 'propose' ? { kind: 'working', payload: { note: 'text' } } : {};
+    const result = await client.call(name, args, context);
+    assert.equal(result.status, 'executed'); assert.deepEqual(result.result.citations, [{ ref: 'r' }]);
+  }
+  assert.equal(calls.length, 18); assert.ok(calls.every(([path], i) => path === (i % 2 ? '/mcp' : '/v1/decide')));
+  await assert.rejects(client.call('delete', {}, context));
+  await assert.rejects(client.call('health', {}, { ...context, purpose: '' }));
+});
+
+const refs = { decisionId: 'decision', evidenceId: 'evidence', citations: ['governance-ref'] };
+const context = { agentId: 'agent', runId: 'run', purpose: 'research', workloadToken: 'workload-secret-123' };
+async function fixture(t, options = {}) {
+  const requests = []; let chats = 0; const events = [];
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const part of req) raw += part;
+    const body = JSON.parse(raw || '{}'); requests.push({ path: req.url, body, headers: req.headers });
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/mcp') {
+      if (options.mcp) return options.mcp(req, res, body);
+      return res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: options.result ?? { text: `answer ${context.workloadToken}`, citations: [{ ref: 'source-1' }], provenance: { source: 'document' } } }));
+    }
+    if (req.url === '/v1/chat/completions') return res.end(JSON.stringify({ governance: refs, choices: [{ message: ++chats === 1 ? { role: 'assistant', tool_calls: [{ id: 'call', function: { name: options.tool ?? 'get_context_pack', arguments: JSON.stringify(options.args ?? { purpose: 'research' }) } }] } : { role: 'assistant', content: 'completed' } }] }));
+    if (req.url.endsWith('/verify')) return res.end(JSON.stringify({ ...body, approved: true, approvalId: 'approval' }));
+    if (req.url === '/v1/decide') {
+      const outcome = body.approval ? 'ALLOW' : (options.outcome ?? 'ALLOW');
+      return res.end(JSON.stringify({ ...refs, outcome, ...(outcome === 'HUMAN_APPROVAL' ? { approvalId: 'approval' } : {}), ...(body.approval ? { approval: { approved: true, approver: 'human', decisionId: refs.decisionId, evidenceId: refs.evidenceId, runId: body.runId, agentId: body.agentId, toolName: body.toolName, argumentsHash: body.argumentsHash } } : {}) }));
+    }
+    res.writeHead(404); res.end();
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const config = { proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: 70, maxOutputBytes: 1024, maxFileBytes: 256 } };
+  const definitions = registerKognosTools(dispatcher, config);
+  const client = new KognosClient({ dispatcher, ...config });
+  return { url, dispatcher, config, definitions, client, requests, events };
+}
+
+test('Kognos identity, tool allowlist and egress fail closed', async t => {
+  const f = await fixture(t);
+  for (const key of ['purpose', 'workloadToken']) for (const value of [undefined, '', '   ']) await assert.rejects(f.client.call('health', {}, { ...context, [key]: value }));
+  for (const name of ['delete', 'file_write', 'unknown']) await assert.rejects(f.client.call(name, {}, context), /not allowed/);
+  assert.throws(() => new KognosClient({ ...f.config, dispatcher: f.dispatcher, proxyUrl: 'https://blocked.example/mcp' }));
+  assert.throws(() => new KognosClient({ ...f.config, dispatcher: f.dispatcher, proxyUrl: f.url.replace('http://', 'http://user:pass@') }));
+  assert.equal(f.requests.length, 0);
+});
+
+test('Kognos governance denies and escalates without invoking MCP', async t => {
+  for (const outcome of ['DENY', 'ESCALATE']) {
+    const f = await fixture(t, { outcome });
+    await assert.rejects(f.client.call('health', {}, context), new RegExp(outcome.toLowerCase()));
+    assert.equal(f.requests.filter(r => r.path === '/mcp').length, 0);
+  }
+});
+
+test('Kognos MCP transport failures are bounded and sanitized', async t => {
+  const cases = [
+    (_req, res) => { res.writeHead(500); res.end(context.workloadToken); },
+    (_req, res, body) => res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { message: context.workloadToken } })),
+    (_req, res) => res.end('{bad'),
+    (_req, res) => { res.write('{'); },
+    (_req, res) => res.end('x'.repeat(2048))
+  ];
+  for (const mcp of cases) {
+    const f = await fixture(t, { mcp });
+    await assert.rejects(f.client.call('health', {}, context), error => { assert.equal(error.message, 'Kognos MCP request failed'); assert.ok(!JSON.stringify(error).includes(context.workloadToken)); return true; });
+  }
+});
+
+test('memory proposals validate before governance and never write local files', async t => {
+  const f = await fixture(t);
+  for (const [kind, payload] of [['bad', {}], ['working', null], ['working', []], ['working', { bypass: true }], ['working', { nested: { direct_write: true } }], ['working', { text: 'x'.repeat(300) }]]) await assert.rejects(f.client.proposeMemory(kind, payload, context));
+  await assert.rejects(f.client.call('propose', { kind: 'working', payload: {}, bypass: true }, context));
+  assert.equal(f.requests.length, 0);
+  const { mkdtemp, readdir, rm } = await import('node:fs/promises'); const { join } = await import('node:path'); const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'kontexa-memory-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  await f.client.proposeMemory('working', { path: join(dir, 'memory.json'), note: 'proposal' }, context);
+  assert.deepEqual(await readdir(dir), []);
+});
+
+test('runtime propagates Kognos citations and scrubs echoed workload credentials', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, EventStream } = await import('../src/index.js');
+  for (const result of [{ text: `answer ${context.workloadToken}`, citations: [{ ref: 'source-1' }], provenance: { source: 'doc' } }, { text: 'no references' }]) {
+    const f = await fixture(t, { result }); const stream = new EventStream(); stream.subscribe(e => f.events.push(e));
+    const runtime = new GovernedRuntime({ manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, events: stream });
+    assert.equal((await runtime.run({ model: 'model', messages: [], tools: f.definitions, ...context })).status, 'finished');
+    const chat = f.requests.filter(r => r.path === '/v1/chat/completions'); assert.equal(chat.length, 2); assert.deepEqual(chat[0].body.tools, f.definitions);
+    const toolResult = JSON.parse(chat[1].body.messages.find(m => m.role === 'tool').content);
+    const end = f.events.find(e => e.type === 'TOOL_CALL_END');
+    assert.deepEqual(end.citations, toolResult.citations); assert.deepEqual(toolResult.citations, result.citations ? [{ ref: 'source-1' }, { source: 'doc' }, 'doc'] : []);
+    assert.ok(!JSON.stringify(toolResult).includes(context.workloadToken)); assert.ok(!JSON.stringify(f.events).includes(context.workloadToken));
+  }
+});
+
+test('proposal approval suspends with a readable card and resumes with fresh credential', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, EventStream, InMemoryCheckpointStore, ApprovalInbox } = await import('../src/index.js');
+  const f = await fixture(t, { outcome: 'HUMAN_APPROVAL', tool: 'propose', args: { kind: 'working', payload: { note: 'remember this', password: 'hidden' } } });
+  const store = new InMemoryCheckpointStore(); const stream = new EventStream(); stream.subscribe(e => f.events.push(e));
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store, events: stream });
+  const suspended = await runtime.run({ model: 'model', messages: [], ...context }); assert.equal(suspended.status, 'suspended'); assert.equal(f.requests.filter(r => r.path === '/mcp').length, 0);
+  const record = await store.get(suspended.checkpoint.checkpointId); const inbox = new ApprovalInbox({ checkpointStore: store, gateway: runtime.gateway }); const [card] = await inbox.list();
+  assert.equal(card.redactedArguments.kind, 'working'); assert.match(card.redactedArguments.payloadPreview, /remember this/); assert.doesNotMatch(card.redactedArguments.payloadPreview, /hidden/);
+  assert.ok(card.redactedArguments.payloadBytes > 0); assert.equal(card.decisionId, 'decision'); assert.equal(card.evidenceId, 'evidence'); assert.ok(!JSON.stringify(record).includes(context.workloadToken)); assert.ok(!JSON.stringify(f.events).includes(context.workloadToken));
+  assert.equal((await runtime.resumeFromCheckpoint(record.checkpointId, 'proof', { workloadToken: context.workloadToken })).status, 'finished');
+  assert.equal(f.requests.filter(r => r.path === '/mcp').length, 1); assert.ok(!JSON.stringify(f.events).includes(context.workloadToken));
+});

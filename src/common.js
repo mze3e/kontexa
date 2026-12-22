@@ -15,7 +15,7 @@ export function validateUrl(value) {
 }
 export function contextHeaders(context = {}) {
   const headers = {};
-  for (const [key, header] of Object.entries({ runId: 'X-Kognita-Run-Id', agentId: 'X-Kognita-Agent-Id', sessionId: 'X-Kognita-Session-Id', useCase: 'X-Kognita-Use-Case', workloadToken: 'X-Kognita-Workload-Token' })) {
+  for (const [key, header] of Object.entries({ runId: 'X-Kognita-Run-Id', agentId: 'X-Kognita-Agent-Id', sessionId: 'X-Kognita-Session-Id', useCase: 'X-Kognita-Use-Case', workloadToken: 'X-Kognita-Workload-Token', purpose: 'X-Kognita-Purpose', subject: 'X-Kognita-Subject', location: 'X-Kognita-Location', principalId: 'X-Kognita-Principal-Id' })) {
     if (context[key] !== undefined) {
       if (typeof context[key] !== 'string' || !context[key] || /[\r\n]/.test(context[key])) throw new TypeError(`Invalid ${key}`);
       headers[header] = context[key];
