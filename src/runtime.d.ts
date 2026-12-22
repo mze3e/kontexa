@@ -9,13 +9,14 @@ export type { SuspendToken } from './dispatcher.js';
 export interface Checkpoint { pending: SuspendToken; state: RuntimeState; toolCall: ToolCall; remainingCalls: ToolCall[]; checkpointId?: string }
 export type RunResult = ({ status: 'finished'; message: ModelMessage } | { status: 'suspended'; checkpoint: Checkpoint } | { status: 'suspended'; checkpointId?: string; approvalId?: string; expiresAt?: string }) & GovernanceReferences;
 export interface ChannelAdapter { handle(input: { messages: ModelMessage[]; model: string; tools?: unknown[]; sessionId?: string; runId?: string }): Promise<RunResult> }
-export interface RunHandle extends DelegationParent { readonly workloadToken?: string; reserveSteps(count: number): void }
+export interface RunHandle extends DelegationParent { readonly workloadToken?: string; reserveSteps(count: number): void; releaseSteps(count: number): void }
 export declare class GovernedRuntime {
   constructor(config: { manifest: AgentManifest; gateway: KognitaGatewayClient; dispatcher: GovernedToolDispatcher; events?: EventStream; checkpointStore?: CheckpointStore; skillRegistry?: import('./skills.js').SkillRegistry; approvalAdapter?: import('./approvals.js').ApprovalAdapter; hooks?: { onEvent?: (event: import('./agui.js').AGUIEvent) => void } });
   manifest: AgentManifest; gateway: KognitaGatewayClient; dispatcher: GovernedToolDispatcher; events: EventStream;
   getActiveRunHandle(runId: string): RunHandle | undefined;
   emit(type: import('./agui.js').EventType, fields: Record<string, unknown>): import('./agui.js').AGUIEvent;
   run(input: { messages: ModelMessage[]; model: string; tools?: unknown[]; sessionId?: string; runId?: string; workloadToken?: string; purpose?: string; subject?: string; location?: string; principalId?: string; lineage?: import('./delegation.js').Lineage; allowedTools?: string[]; maxSteps?: number; skill?: { name: string; version: string; sha256?: string }; scopes?: string[]; entitlements?: string[]; permissions?: string[]; profileHash?: string; sandboxProfile?: import('./sandbox.js').EnvironmentProfile; decisionId?: string; evidenceId?: string; delegationDepth?: number; rootRunId?: string }): Promise<RunResult>;
+  resumeSkill(checkpointId: string, approval: unknown, options?: { workloadToken?: string }): Promise<RunResult>;
   resumeFromCheckpoint(checkpointId: string, approvalTokenOrVerification: unknown, options?: { workloadToken?: string; purpose?: string; subject?: string; location?: string; principalId?: string }): Promise<RunResult>;
   resume(checkpoint: Checkpoint, approval: ApprovalDecision, options?: { workloadToken?: string; purpose?: string; subject?: string; location?: string; principalId?: string }): Promise<RunResult>;
 }

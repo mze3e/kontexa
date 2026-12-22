@@ -17,8 +17,12 @@ export class RoutineRegistry {
   }
   resolve(id) { const item = this.#items.get(id); if (!item) throw new Error('Routine not found'); return item; }
 }
+function routineDefinition(routine) {
+  return { routineId: routine.routineId, purpose: routine.purpose, subject: routine.subject, agentId: routine.agentId, useCase: routine.useCase ?? routine.purpose, model: routine.model ?? '', messages: routine.messages ?? [], scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], maxSteps: routine.maxSteps, profileHash: routine.profileHash, skill: routine.skill ?? null, trigger: routine.trigger };
+}
 export class RoutineRunner {
   #firings = new Map();
+  #lastFire = new Map();
   constructor({ registry, skills, dispatcher, runtime, dedupFilePath, checkpointStore, approvalAdapter, now = () => Date.now() }) {
     if (!(registry instanceof RoutineRegistry) || !dispatcher || !(runtime instanceof GovernedRuntime) || typeof now !== 'function') throw new TypeError('Invalid routine runner');
     Object.assign(this, { registry, skills, dispatcher, runtime, checkpointStore, approvalAdapter, now });
@@ -32,7 +36,9 @@ export class RoutineRunner {
       const time = Date.parse(scheduledAt); const now = Number(this.now());
       if (!Number.isFinite(time) || !Number.isFinite(now) || time > now) throw new TypeError('Invalid or premature scheduled time');
       const start = Math.floor(time / t.intervalMs) * t.intervalMs;
+      const current = Math.floor(now / t.intervalMs) * t.intervalMs;
       if (start > now) throw new TypeError('Schedule slot is not due');
+      if (start !== current) throw new TypeError('Schedule slot is not current');
       slot = new Date(start).toISOString();
       canonicalScheduledAt = new Date(time).toISOString();
     } else {
@@ -41,9 +47,15 @@ export class RoutineRunner {
     }
     const id = t.type === 'schedule' ? slot : required(triggerId, 'trigger ID');
     const key = createHash('sha256').update(JSON.stringify([routineId,id])).digest('hex');
+    if (t.type === 'schedule') {
+      const last = this.#lastFire.get(routineId) ?? (this.dedupStore ? (await this.dedupStore.locked(store => store.items[`last:${routineId}`]?.at ?? null)) : null);
+      const existing = this.#firings.has(key) || (this.dedupStore ? await this.dedupStore.locked(store => store.items[key] && store.items[key].state !== 'retryable') : false);
+      if (!existing && Number.isFinite(last) && Number(this.now()) - last < t.intervalMs) throw new TypeError('Schedule interval has not elapsed');
+    }
     const base = { routineId, triggerType: t.type, triggerId: id, idempotencyKey: key };
     const runId = randomUUID(); const context = { runId, agentId: routine.agentId, useCase: routine.useCase ?? routine.purpose, actorType: 'system', systemActor: true, purpose: routine.purpose, subject: routine.subject, scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], workloadToken, tokenExpiresAt };
-    const args = { ...base, profileHash: routine.profileHash, maxSteps: routine.maxSteps, ...(routine.skill ? { skill: routine.skill } : {}), ...(slot ? { slot, scheduledAt: canonicalScheduledAt } : { eventName, payload: event, payloadHash: argumentsHash(event) }) };
+    const definition = routineDefinition(routine);
+    const args = { ...base, profileHash: routine.profileHash, maxSteps: routine.maxSteps, model: routine.model ?? '', messages: routine.messages ?? [], routineHash: argumentsHash(definition), ...(routine.skill ? { skill: routine.skill } : {}), ...(slot ? { slot, scheduledAt: canonicalScheduledAt } : { eventName, payload: event, payloadHash: argumentsHash(event) }) };
     let refs;
     try { refs = await decide(this.dispatcher, 'routine.trigger', args, context); }
     catch { return { ...base, status: 'blocked', decisionId: null, evidenceId: null, citations: [], reason: 'Trigger validation or governance failed' }; }
@@ -53,7 +65,7 @@ export class RoutineRunner {
     if (refs.outcome === 'HUMAN_APPROVAL' && this.#firings.has(key)) return { ...base, ...refs, status: 'suspended' };
     const promise = this.#claimAndFire({ routine, base, context, args, event, refs }); this.#firings.set(key, promise);
     let result; try { result = await promise; } catch (error) { this.#firings.delete(key); await this.#setClaim(key, { state: 'retryable' }); throw error; }
-    if (result.status === 'blocked') this.#firings.delete(key);
+    if (result.status === 'blocked' || result.status === 'failed') this.#firings.delete(key);
     return result;
   }
   async #setClaim(key, value) {
@@ -62,11 +74,11 @@ export class RoutineRunner {
   async #claimAndFire(input) {
     const { routine, base, context, args, event, refs } = input; const key = base.idempotencyKey;
     if (this.dedupStore) {
-      const claimed = await this.dedupStore.locked(store => { const existing = store.items[key]; if (existing && existing.state !== 'retryable') return false; store.items[key] = { state: 'claimed' }; return true; }, true);
+      const claimed = await this.dedupStore.locked(store => { const existing = store.items[key]; if (existing?.state === 'claimed' && Date.now() - Date.parse(existing.claimedAt ?? 0) > 30000) existing.state = 'retryable'; if (existing && existing.state !== 'retryable') return false; store.items[key] = { state: 'claimed', claimedAt: new Date().toISOString() }; return true; }, true);
       if (!claimed) return { ...base, status: 'blocked', decisionId: null, evidenceId: null, citations: [], reason: 'Duplicate trigger' };
     }
     if (refs.outcome === 'HUMAN_APPROVAL') {
-      if (!this.checkpointStore || !refs.approvalId) { await this.#setClaim(key, { state: 'retryable' }); return { ...base, ...refs, status: 'suspended' }; }
+      if (!this.checkpointStore || !refs.approvalId) { await this.#setClaim(key, { state: 'retryable' }); return { ...base, ...refs, status: 'blocked', reason: 'Checkpoint store and approval ID required' }; }
       const checkpointId = randomUUID(); const createdAt = new Date().toISOString(); const { workloadToken, tokenExpiresAt, ...safeContext } = context;
       await this.checkpointStore.save({ checkpointId, runId: context.runId, sessionId: context.runId, agentId: context.agentId, ...refs, toolName: 'routine.trigger', toolArgs: args, argumentsHash: argumentsHash(args), status: 'pending', createdAt, updatedAt: createdAt, expiresAt: refs.expiresAt ?? null, resumePayload: { kind: 'routine', context: safeContext, event } });
       await this.#setClaim(key, { state: 'suspended', checkpointId });
@@ -77,27 +89,31 @@ export class RoutineRunner {
   async #execute({ routine, base, context, event, refs }) {
     try {
       if (routine.skill) { if (!this.skills || this.runtime.skillRegistry !== this.skills) throw new Error('Skill registry required'); this.skills.resolve(routine.skill.name, routine.skill.version, routine.skill.sha256); }
-      const result = await this.runtime.run({ messages: [...structuredClone(routine.messages ?? []), ...(event ? [{ role: 'system', content: `Routine event: ${JSON.stringify(event)}` }] : [])], model: routine.model, runId: context.runId, workloadToken: context.workloadToken, purpose: routine.purpose, subject: routine.subject, profileHash: routine.profileHash, maxSteps: routine.maxSteps, scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], skill: routine.skill, ...(event ? { event } : {}) });
+      const result = await this.runtime.run({ messages: [...structuredClone(routine.messages ?? []), ...(event ? [{ role: 'user', content: `Routine event: ${JSON.stringify(event)}` }] : [])], model: routine.model, runId: context.runId, workloadToken: context.workloadToken, purpose: routine.purpose, subject: routine.subject, profileHash: routine.profileHash, maxSteps: routine.maxSteps, scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], skill: routine.skill, ...(event ? { event } : {}) });
       if (result?.status === 'suspended') {
         const checkpointId = result.checkpointId ?? result.checkpoint?.checkpointId;
         const output = scrub({ ...base, ...refs, status: 'suspended', runId: context.runId, ...(checkpointId ? { checkpointId } : {}), ...(result.approvalId ?? result.checkpoint?.pending?.approvalId ? { approvalId: result.approvalId ?? result.checkpoint.pending.approvalId } : {}), result }, context.workloadToken);
         await this.#setClaim(base.idempotencyKey, { state: 'suspended', ...(checkpointId ? { checkpointId } : {}) }); return output;
       }
       const output = scrub({ ...base, ...refs, status: 'fired', runId: context.runId, result }, context.workloadToken);
+      this.#lastFire.set(routine.routineId, Number(this.now()));
+      if (this.dedupStore) await this.dedupStore.locked(store => { store.items[`last:${routine.routineId}`] = { at: Number(this.now()) }; }, true);
       await this.#setClaim(base.idempotencyKey, { state: 'completed', result: output }); return output;
-    } catch { await this.#setClaim(base.idempotencyKey, { state: 'completed' }); return { ...base, ...refs, status: 'failed', reason: 'Routine execution failed' }; }
+    } catch { await this.#setClaim(base.idempotencyKey, { state: 'retryable' }); return { ...base, ...refs, status: 'failed', reason: 'Routine execution failed' }; }
   }
   async resumeTrigger(checkpointId, { workloadToken, approval }) {
     if (!this.checkpointStore || !this.approvalAdapter) throw new Error('Approval configuration required');
     const record = await this.checkpointStore.get(checkpointId);
     if (!record || !['pending', 'approved'].includes(record.status) || record.toolName !== 'routine.trigger' || record.resumePayload?.kind !== 'routine') throw new Error('Invalid routine checkpoint');
     const routine = this.registry.resolve(record.toolArgs.routineId);
+    if (record.toolArgs.routineHash !== argumentsHash(routineDefinition(routine))) throw new Error('Routine definition changed');
     if (this.runtime.manifest.agentId !== routine.agentId || record.agentId !== routine.agentId || this.runtime.manifest.useCase !== (routine.useCase ?? routine.purpose)) throw new Error('Routine runtime identity mismatch');
     const context = { ...record.resumePayload.context, workloadToken };
     token(context);
     const request = { approvalId: record.approvalId, approval, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: argumentsHash(record.toolArgs) };
     const verified = await this.approvalAdapter.verify(request, context);
     for (const key of ['approvalId','decisionId','evidenceId','runId','agentId','toolName','argumentsHash']) if (String(verified?.[key]) !== String(request[key])) throw new Error('Kognita approval mismatch');
+    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
     await this.checkpointStore.claimResuming(checkpointId);
     const { routineId, triggerType, triggerId, idempotencyKey } = record.toolArgs;

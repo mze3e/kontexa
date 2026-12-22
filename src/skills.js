@@ -17,8 +17,9 @@ function validate(manifest) {
 export class SkillRegistry {
   #skills = new Map();
   register(manifest) { validate(manifest); const key = `${manifest.name}@${manifest.version}`; if (this.#skills.has(key)) throw new Error('Duplicate skill'); const item = freeze(structuredClone(manifest)); this.#skills.set(key, item); return item; }
-  resolve(name, version, expectedHash) { const item = this.#skills.get(`${name}@${version}`); if (!item) throw new Error('Skill not found'); validate(item); if (expectedHash !== undefined && expectedHash !== item.sha256) throw new Error('Skill hash mismatch'); return item; }
-  async activate({ name, version, sha256, context, allowedTools, dispatcher, checkpointStore }) {
+  resolve(name, version, expectedHash) { const item = this.#skills.get(`${name}@${version}`); if (!item) throw new Error('Skill not found'); validate(item); if (typeof expectedHash !== 'string' || expectedHash !== item.sha256) throw new Error('Skill hash mismatch'); return item; }
+  async activate({ name, version, sha256, context, allowedTools, dispatcher, checkpointStore, continuation }) {
+    if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw new Error('Skill hash required');
     const skill = this.resolve(name, version, sha256); subset(skill.declaredTools, allowedTools, 'tools');
     subset(skill.declaredPermissions.scopes, context.scopes, 'scopes'); subset(skill.declaredPermissions.entitlements, context.entitlements, 'entitlements');
     if (skill.declaredPermissions.purpose !== context.purpose) throw new Error('Skill purpose mismatch');
@@ -28,7 +29,7 @@ export class SkillRegistry {
       const checkpointId = randomUUID(); const createdAt = new Date().toISOString();
       const { workloadToken, tokenExpiresAt, ...safeContext } = context;
       const args = { name, version, sha256: skill.sha256 };
-      await checkpointStore.save({ checkpointId, runId: context.runId, sessionId: context.sessionId ?? context.runId, agentId: context.agentId, ...governance, toolName: 'skill.activate', toolArgs: args, argumentsHash: argumentsHash(args), status: 'pending', createdAt, updatedAt: createdAt, expiresAt: governance.expiresAt ?? null, resumePayload: { kind: 'skill', context: safeContext, allowedTools } });
+      await checkpointStore.save({ checkpointId, runId: context.runId, sessionId: context.sessionId ?? context.runId, agentId: context.agentId, ...governance, toolName: 'skill.activate', toolArgs: args, argumentsHash: argumentsHash(args), citations: governance.citations, status: 'pending', createdAt, updatedAt: createdAt, expiresAt: governance.expiresAt ?? null, resumePayload: { kind: 'skill', context: safeContext, allowedTools, ...(continuation ? { continuation } : {}) } });
       return { status: 'suspended', checkpointId, ...governance };
     }
     return governance.outcome === 'ALLOW' ? { status: 'activated', skill, ...governance } : { status: governance.outcome === 'HUMAN_APPROVAL' ? 'suspended' : 'blocked', ...governance };
@@ -45,6 +46,7 @@ export class SkillRegistry {
     const request = { approvalId: record.approvalId, approval, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: argumentsHash(record.toolArgs) };
     const verified = await approvalAdapter.verify(request, context);
     for (const key of ['approvalId', 'decisionId', 'evidenceId', 'runId', 'agentId', 'toolName', 'argumentsHash']) if (String(verified?.[key]) !== String(request[key])) throw new Error('Kognita approval mismatch');
+    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await checkpointStore.markClosed(checkpointId, verified.status, {}); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
     await checkpointStore.claimResuming(checkpointId); await checkpointStore.markResumed(checkpointId, { decisionId: record.decisionId, evidenceId: record.evidenceId });
     return { status: 'activated', skill, decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, evolveBoundary: record.evolveBoundary };

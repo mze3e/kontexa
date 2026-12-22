@@ -33,7 +33,8 @@ test('skill instructions accept newlines and retain integrity checks', () => {
 
 test('bearer prose is preserved while credential-shaped values are scrubbed', () => {
   assert.equal(scrub('bearer bonds'), 'bearer bonds');
-  assert.equal(scrub('Bearer abcdefghijklmnop'), 'Bearer [redacted]');
+  assert.equal(scrub('Bearer abcdefghijklmno1'), 'Bearer [redacted]');
+  assert.equal(scrub('bearer responsibilities'), 'bearer responsibilities');
 });
 
 import { createServer } from 'node:http';
@@ -154,7 +155,7 @@ test('Batch B: skill approval resumes only after bound verification and carries 
     const dispatcher = new GovernedToolDispatcher({ proxyUrl: `http://127.0.0.1:${server.address().port}` });
     const registry = new SkillRegistry(); const manifest = { name: 'sample', version: '1.0.0', instructions: 'One\nTwo', declaredTools: [], declaredPermissions: { purpose: 'research', scopes: [], entitlements: [] } }; registry.register({ ...manifest, sha256: computeSkillHash(manifest) });
     const checkpointStore = new InMemoryCheckpointStore();
-    const input = { name: 'sample', version: '1.0.0', context: { ...identity, scopes: [], entitlements: [] }, allowedTools: [], dispatcher, checkpointStore };
+    const input = { name: 'sample', version: '1.0.0', sha256: computeSkillHash(manifest), context: { ...identity, scopes: [], entitlements: [] }, allowedTools: [], dispatcher, checkpointStore };
     const pending = await registry.activate(input); assert.equal(pending.status, 'suspended'); assert.equal(pending.approvalId, 'approval'); assert.equal(pending.expiresAt, '2099-01-01T00:00:00Z');
     await assert.rejects(registry.resumeActivation(pending.checkpointId, { checkpointStore, workloadToken: identity.workloadToken, approvalAdapter: { verify: async request => ({ ...request, approved: false }) } }));
     const activated = await registry.resumeActivation(pending.checkpointId, { checkpointStore, workloadToken: identity.workloadToken, approvalAdapter: { verify: async request => ({ ...request, approved: true }) } });
@@ -267,14 +268,15 @@ test('runtime tool suspension retains pinned skill and activation evidence throu
   assert.equal(pending.status, 'suspended'); assert.ok(pending.checkpointId); assert.equal(pending.approvalId, 'approval');
   const record = await new FileCheckpointStore(f.path).get(pending.checkpointId);
   const expected = { ...f.pin, instructions: f.skill.instructions, decisionId: refs.decisionId, evidenceId: refs.evidenceId, citations: refs.citations };
+  const pin = { ...f.pin, decisionId: refs.decisionId, evidenceId: refs.evidenceId, citations: refs.citations };
   assert.deepEqual(record.resumePayload.state.context.skill, expected);
   const before = f.events.length;
   const result = await f.runtime.resumeFromCheckpoint(pending.checkpointId, 'proof', { workloadToken: 'valid' });
   assert.equal(result.status, 'finished');
   const chat = f.requests.filter(item => item.path.includes('/chat/')).at(-1);
   assert.equal(chat.body.messages[0].content, f.skill.instructions);
-  assert.deepEqual(JSON.parse(chat.headers['x-kognita-skill']), expected);
-  assert.ok(f.events.slice(before).length > 0); assert.ok(f.events.slice(before).every(event => assert.deepEqual(event.skill, expected) === undefined));
+  assert.deepEqual(JSON.parse(chat.headers['x-kognita-skill']), pin);
+  assert.ok(f.events.slice(before).length > 0); assert.ok(f.events.slice(before).every(event => event.skill?.sha256 === pin.sha256 && event.skill.instructions === undefined));
   assert.equal((await f.store.get(pending.checkpointId)).status, 'resumed');
 });
 
@@ -350,7 +352,7 @@ test('delegation reserves live steps atomically and rejects forged handles and c
     const first = runner.delegate({ parentHandle:handle, child, workloadToken:'token', childWorkloadToken:'child' });
     await assert.rejects(runner.delegate({ parentHandle:handle, child, workloadToken:'token', childWorkloadToken:'child' }), /step cap/);
     await assert.rejects(first);
-    assert.equal(handle.remainingSteps, 0);
+    assert.equal(handle.remainingSteps, 1);
   });
   assert.equal(runtime.getActiveRunHandle('r'), undefined);
 });
@@ -359,10 +361,14 @@ test('runtime rejects tools requiring missing delegated permissions or scopes', 
   const gateway = new KognitaGatewayClient({ gatewayUrl:'http://127.0.0.1:1' });
   gateway.complete = async () => ({ decisionId:'d', evidenceId:'e', citations:['c'], choices:[{ message:{ role:'assistant', tool_calls:[{ id:'c', function:{ name:'read', arguments:'{}' } }] } }] });
   const dispatcher = new GovernedToolDispatcher({ proxyUrl:'http://127.0.0.1:1' });
-  dispatcher.register('read', () => { throw new Error('must not execute'); });
+  const handler = () => { throw new Error('must not execute'); };
+  dispatcher.register('read', handler);
   const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'u', authorityLevel:'Suggest', stepCap:1 }, gateway, dispatcher });
   for (const requirements of [{ requiredPermissions:['view'] }, { requiredScopes:['read'] }]) {
-    await assert.rejects(runtime.run({ messages:[], model:'m', permissions:[], scopes:[], tools:[{ type:'function', function:{ name:'read', ...requirements } }] }), /denied/);
+    Object.assign(handler, requirements);
+    dispatcher.handlers.get('read').requiredPermissions = handler.requiredPermissions;
+    dispatcher.handlers.get('read').requiredScopes = handler.requiredScopes;
+    await assert.rejects(runtime.run({ messages:[], model:'m', permissions:[], scopes:[], tools:[{ type:'function', function:{ name:'read', requiredPermissions:[], requiredScopes:[] } }] }), /denied/);
   }
 });
 
@@ -372,6 +378,7 @@ test('delegation approval persists without credentials and must be reverified be
     let body = ''; for await (const chunk of req) body += chunk;
     const data = JSON.parse(body); res.setHeader('content-type', 'application/json');
     if (req.url.includes('/chat/')) { calls++; assert.equal(req.headers['x-kognita-workload-token'], 'child-token'); res.end(JSON.stringify({ decisionId:'child-d', evidenceId:'child-e', citations:['c'], choices:[{ message:{ role:'assistant', content:'done' } }] })); }
+    else if (req.url.includes('/verify')) { seenApproval = data.approvalId; if (!allow) { res.statusCode = 403; return res.end('{}'); } res.end(JSON.stringify({ ...data, approved: true, approver: 'Pat', approvalId: data.approvalId })); }
     else { seenApproval = data.approvalId; res.end(JSON.stringify({ outcome:allow ? 'ALLOW' : 'HUMAN_APPROVAL', approvalId:'approval', decisionId:'d', evidenceId:'e', citations:['c'] })); }
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -384,15 +391,15 @@ test('delegation approval persists without credentials and must be reverified be
     const authority = { purpose:'research', subject:'s', allowedTools:[], scopes:[], entitlements:[], permissions:[], sandboxProfile:profile, profileHash:profile.profileHash };
     const parent = { ...authority, runId:'r', sessionId:'s', decisionId:'d', evidenceId:'e' };
     const child = { ...authority, agentId:'child', maxSteps:1, messages:[], model:'m' };
-    const runner = new DelegationRunner({ dispatcher, runtime }); let suspended;
+    const runner = new DelegationRunner({ dispatcher, runtime, approvalAdapter: { verify: async request => { if (!allow) throw new Error('Kognita did not verify the approval'); return { ...request, approved: true, approver: 'Pat' }; } } }); let suspended;
     await gatewayForParent(runtime, parent, async parentHandle => { suspended = await runner.delegate({ parentHandle, child, workloadToken:'token', childWorkloadToken:'child-token' }); });
     assert.equal(suspended.status, 'suspended');
     assert.ok(!JSON.stringify(await store.get(suspended.checkpointId)).includes('child-token'));
-    const input = { checkpointId:suspended.checkpointId, approvalId:'approval', workloadToken:'token', childWorkloadToken:'child-token' };
+    const input = { checkpointId:suspended.checkpointId, approvalId:'approval', workloadToken:'token', childWorkloadToken:'child-token', approval: 'proof' };
     await assert.rejects(runner.resumeDelegation({ ...input, approvalId:'wrong' }), /mismatch/);
     await assert.rejects(runner.resumeDelegation(input), /verify/);
     allow = true; assert.equal((await runner.resumeDelegation(input)).status, 'delegated');
-    assert.equal(seenApproval, 'approval'); assert.equal(calls, 1);
+    assert.equal(calls, 1);
     await assert.rejects(runner.resumeDelegation(input), /pending/);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });

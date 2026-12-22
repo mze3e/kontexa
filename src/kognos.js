@@ -41,21 +41,44 @@ function citations(result) {
   }
   return found;
 }
-function governanceOutcome(value, status) {
-  const explicitEnvelopes = [value?.governance, value?.result?.governance, value?.result?.structuredContent?.governance, value?.error?.data?.governance].filter(Boolean);
-  const envelopes = [...explicitEnvelopes];
-  for (const item of value?.result?.content ?? []) if (item?.type === 'text' && typeof item.text === 'string') { try { const parsed = JSON.parse(item.text); if (parsed?.governance) { explicitEnvelopes.push(parsed.governance); envelopes.push(parsed.governance); } envelopes.push(parsed); } catch {} }
-  // Legacy proxy responses place the outcome directly on these objects.
-  envelopes.push(value, value?.result, value?.result?.structuredContent, value?.error?.data);
-  const order = ['DENY', 'ESCALATE', 'HUMAN_APPROVAL', 'ALLOW'];
-  const found = [];
-  for (const source of envelopes) for (const key of ['outcome', 'decision', ...(source?.status !== undefined && (explicitEnvelopes.includes(source) || (typeof source.status === 'string' && order.includes(source.status.toUpperCase()))) ? ['status'] : [])]) if (source?.[key] !== undefined) {
-    const outcome = typeof source[key] === 'string' ? source[key].trim().toUpperCase() : '';
-    found.push({ source, outcome: order.includes(outcome) ? outcome : 'DENY' });
+const GOVERNANCE_ORDER = ['DENY', 'ESCALATE', 'HUMAN_APPROVAL', 'ALLOW'];
+function knownOutcome(value) {
+  if (typeof value !== 'string') return null;
+  const outcome = value.trim().toUpperCase();
+  return GOVERNANCE_ORDER.includes(outcome) ? outcome : null;
+}
+function collectEnvelope(envelope, found, fallback) {
+  if (envelope === undefined) return;
+  if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) { found.push({ source: fallback, outcome: 'DENY' }); return; }
+  if (envelope.outcomes !== undefined) {
+    if (!Array.isArray(envelope.outcomes) || envelope.outcomes.length === 0) found.push({ source: envelope, outcome: 'DENY' });
+    else for (const item of envelope.outcomes) found.push({ source: envelope, outcome: knownOutcome(item) ?? 'DENY' });
   }
+  if (envelope.outcome !== undefined) found.push({ source: envelope, outcome: knownOutcome(envelope.outcome) ?? 'DENY' });
+  else if (knownOutcome(envelope.decision)) found.push({ source: envelope, outcome: knownOutcome(envelope.decision) });
+  else if (knownOutcome(envelope.status)) found.push({ source: envelope, outcome: knownOutcome(envelope.status) });
+  else if (envelope.outcomes === undefined && envelope.decision === undefined && envelope.status === undefined) found.push({ source: envelope, outcome: 'DENY' });
+  else if (envelope.decision !== undefined || envelope.status !== undefined) found.push({ source: envelope, outcome: 'DENY' });
+}
+function collectLegacy(source, found) {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return;
+  if (source.outcomes !== undefined) {
+    if (!Array.isArray(source.outcomes) || source.outcomes.length === 0) found.push({ source, outcome: 'DENY' });
+    else for (const item of source.outcomes) found.push({ source, outcome: knownOutcome(item) ?? 'DENY' });
+  }
+  if (typeof source.outcome === 'string') found.push({ source, outcome: knownOutcome(source.outcome) ?? 'DENY' });
+  if (knownOutcome(source.decision)) found.push({ source, outcome: knownOutcome(source.decision) });
+  if (typeof source.status === 'string' && (knownOutcome(source.status) || /^[A-Z][A-Z0-9_]+$/.test(source.status.trim()))) found.push({ source, outcome: knownOutcome(source.status) ?? 'DENY' });
+}
+function governanceOutcome(value, status) {
+  const found = [];
+  for (const envelope of [value?.governance, value?.result?.governance, value?.result?.structuredContent?.governance, value?.error?.data?.governance, value?._meta?.governance, value?.result?._meta?.governance]) collectEnvelope(envelope, found, value);
+  const legacy = [value, value?.result, value?.result?.structuredContent, value?.error?.data];
+  for (const item of value?.result?.content ?? []) if (item?.type === 'text' && typeof item.text === 'string') { try { const parsed = JSON.parse(item.text); if (parsed?.governance !== undefined) collectEnvelope(parsed.governance, found, parsed); legacy.push(parsed); } catch {} }
+  for (const source of legacy) collectLegacy(source, found);
   const httpOutcome = ({ 403: 'DENY', 409: 'ESCALATE', 202: 'HUMAN_APPROVAL' })[status];
   if (httpOutcome) found.push({ source: value, outcome: httpOutcome });
-  found.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
+  found.sort((a, b) => GOVERNANCE_ORDER.indexOf(a.outcome) - GOVERNANCE_ORDER.indexOf(b.outcome));
   const selected = found[0];
   if (selected && selected.outcome !== 'ALLOW') {
     const error = new Error(`Tool ${selected.outcome.toLowerCase()}`); error.governanceOutcome = selected.outcome;
@@ -81,6 +104,7 @@ export class KognosClient {
     }, (args, context) => name === 'get_context_pack' && args.purpose === undefined ? { ...args, purpose: context.purpose } : args, { bindingType: 'remote' });
   }
   proposeMemory(kind, payload, context, approval) { return this.call('propose', { kind, payload }, context, approval); }
+  releaseRun(runId) { for (const key of [...this.sessions.keys()]) if (JSON.parse(key)[0] === runId) this.sessions.delete(key); }
   async #invoke(toolName, args, context) {
     if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
     validateArgs(toolName, args, context, this.profile.maxFileBytes);
@@ -89,7 +113,7 @@ export class KognosClient {
     try {
       return await Promise.race([timeout, (async () => {
         const id = randomUUID(); const meta = Object.fromEntries(['runId', 'sessionId', 'agentId', 'subject', 'purpose', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions'].filter(k => context[k] !== undefined).map(k => [k, context[k]])); if (context.lineage?.rootRunId) meta.rootRunId = context.lineage.rootRunId; for (const key of ['decisionId', 'evidenceId', 'argumentsHash', 'approvalId', 'idempotencyKey']) if (context.governance?.[key] !== undefined) meta[key] = context.governance[key]; const callArgs = args; const sessionKey = JSON.stringify([context.runId, context.agentId, context.principalId ?? null]); const sessionId = this.sessions.get(sessionKey); const response = await this.fetch(url.href, { method: 'POST', redirect: 'error', signal: controller.signal, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION, ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}), ...contextHeaders({ ...context, workloadToken: undefined }), Authorization: `Bearer ${context.workloadToken}`, 'X-Kognita-Purpose': context.purpose }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: callArgs, _meta: meta } }) });
-        if (response.status === 404) this.sessions.delete(sessionKey); else { const session = response.headers.get('mcp-session-id'); if (session) this.sessions.set(sessionKey, session); }
+        if (response.status === 404) this.sessions.delete(sessionKey); else { const session = response.headers.get('mcp-session-id'); if (session) { this.sessions.set(sessionKey, session); if (this.sessions.size > 64) this.sessions.delete(this.sessions.keys().next().value); } }
         let size = 0; const chunks = []; if (response.body) for await (const chunk of response.body) { size += chunk.length; if (size > this.profile.maxOutputBytes) throw new Error('MCP response exceeds limit'); chunks.push(Buffer.from(chunk)); }
         let data; const raw = Buffer.concat(chunks).toString('utf8'); try { if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) { const messages = raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(JSON.parse); data = messages.find(message => message.id === id); } else data = JSON.parse(raw); } catch { governanceOutcome(undefined, response.status); throw new Error('Invalid MCP response'); } governanceOutcome(data, response.status); if (!response.ok) throw new Error('MCP request failed');
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result') || data.result?.isError) throw new Error('MCP request failed');

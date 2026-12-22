@@ -21,9 +21,9 @@ test('skills, routine triggers and delegation pass through decisions and attenua
     for (const version of ['latest','^1.0.0','*']) assert.throws(() => skills.register({ ...skill, version }));
     assert.throws(() => skills.resolve('reader','1.0.0','0'.repeat(64)));
     const context = { runId:'r', agentId:'a', workloadToken:'credential-value', purpose:'work', scopes:['read'], entitlements:['one'] };
-    assert.equal((await skills.activate({ name:'reader', version:'1.0.0', context, allowedTools:['read'], dispatcher })).status,'activated');
-    await assert.rejects(skills.activate({ name:'reader', version:'1.0.0', context, allowedTools:[], dispatcher }));
-    await assert.rejects(skills.activate({ name:'reader', version:'1.0.0', context:{ ...context, purpose:'other' }, allowedTools:['read'], dispatcher }));
+    assert.equal((await skills.activate({ name:'reader', version:'1.0.0', sha256: skill.sha256, context, allowedTools:['read'], dispatcher })).status,'activated');
+    await assert.rejects(skills.activate({ name:'reader', version:'1.0.0', sha256: skill.sha256, context, allowedTools:[], dispatcher }));
+    await assert.rejects(skills.activate({ name:'reader', version:'1.0.0', sha256: skill.sha256, context:{ ...context, purpose:'other' }, allowedTools:['read'], dispatcher }));
     const registry = new RoutineRegistry(); registry.register({ routineId:'job', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, trigger:{ type:'event', eventName:'event', schema:{ value:'string' } }, skill:{ name:'reader', version:'1.0.0', sha256:skill.sha256 } });
     registry.register({ routineId:'timer', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, trigger:{ type:'schedule', intervalMs:1000 } });
     let runs = 0; const routineRuntime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:2 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher, skillRegistry:skills }); routineRuntime.run = async () => { runs++; return { ok:true }; }; const runner = new RoutineRunner({ registry, skills, dispatcher, runtime:routineRuntime });
@@ -63,7 +63,7 @@ test('file-backed routine claims survive a new runner', async () => {
     const dispatcher = new GovernedToolDispatcher({ proxyUrl: `http://127.0.0.1:${server.address().port}` });
     let runs = 0;
     const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:1 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher }); runtime.run = async () => { runs++; }; const config = { registry, dispatcher, dedupFilePath: join(dir, 'claims.json'), runtime };
-    const input = { routineId: 'timer', scheduledAt: '2026-01-01T00:00:00Z', workloadToken: 'credential' };
+    const input = { routineId: 'timer', scheduledAt: new Date().toISOString(), workloadToken: 'credential' };
     assert.equal((await new RoutineRunner(config).fire(input)).status, 'fired');
     assert.equal((await new RoutineRunner(config).fire(input)).status, 'blocked');
     assert.equal(runs, 1);
@@ -84,7 +84,7 @@ test('skill pinning, integrity, immutability and activation decisions', async ()
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
   try {
     const dispatcher = new GovernedToolDispatcher({ proxyUrl:`http://127.0.0.1:${server.address().port}` });
-    const input = { name:'reader', version:'1.0.0', context:{ runId:'r', agentId:'a', workloadToken:'credential', purpose:'work', scopes:['read'], entitlements:['one'] }, allowedTools:['read'], dispatcher };
+    const input = { name:'reader', version:'1.0.0', sha256: skill.sha256, context:{ runId:'r', agentId:'a', workloadToken:'credential', purpose:'work', scopes:['read'], entitlements:['one'] }, allowedTools:['read'], dispatcher };
     for (outcome of ['DENY','ESCALATE','HUMAN_APPROVAL']) assert.notEqual((await registry.activate(input)).status,'activated');
     for (const context of [{ ...input.context, scopes:[] }, { ...input.context, entitlements:[] }, { ...input.context, purpose:'other' }]) await assert.rejects(registry.activate({ ...input, context }));
   } finally { await new Promise(resolve => server.close(resolve)); }
