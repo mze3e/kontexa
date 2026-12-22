@@ -28,7 +28,7 @@ test('skills, routine triggers and delegation pass through decisions and attenua
     registry.register({ routineId:'timer', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, model:'m', trigger:{ type:'schedule', intervalMs:1000 } });
     let runs = 0; const routineRuntime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:2 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher, skillRegistry:skills }); routineRuntime.run = async () => { runs++; return { ok:true }; }; const runner = new RoutineRunner({ registry, skills, dispatcher, runtime:routineRuntime });
     const firing = { routineId:'job', triggerId:'1', eventName:'event', payload:{ value:'yes' }, workloadToken:'credential-value' };
-    assert.equal((await runner.fire(firing)).status,'fired'); assert.notEqual((await runner.fire(firing)).status,'fired'); assert.equal(runs,1);
+    assert.equal((await runner.fire(firing)).status,'fired'); const duplicate = await runner.fire(firing); assert.equal(duplicate.status,'blocked'); assert.equal(duplicate.reason,'Duplicate trigger'); assert.equal(runs,1);
     for (const denial of ['DENY','ESCALATE','HUMAN_APPROVAL']) { outcome = denial; assert.notEqual((await runner.fire({ ...firing, triggerId:denial })).status,'fired'); }
     outcome = 'ALLOW'; assert.equal((await runner.fire({ ...firing, triggerId:'missing', workloadToken:undefined })).status,'blocked'); assert.equal(runs,1);
     const profile = createEnvironmentProfile({ workspaceRoot: process.cwd() });

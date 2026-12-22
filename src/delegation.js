@@ -136,12 +136,12 @@ export class DelegationRunner {
     let settled = false;
     try {
       const result = await runtime.run({ messages: child.messages, model: child.model, tools: child.tools, skill: child.skill, runId, sessionId: randomUUID(), workloadToken: credential, lineage, rootRunId: lineage.rootRunId, delegationDepth: lineage.delegationDepth, purpose: parent.purpose, subject: parent.subject, principalId: parent.principalId, location: parent.location, allowedTools: child.allowedTools, scopes: child.scopes, entitlements: child.entitlements, permissions: child.permissions, maxSteps: child.maxSteps, profileHash: child.profileHash, sandboxProfile: child.sandboxProfile, decisionId: refs.decisionId, evidenceId: refs.evidenceId });
-      if (result.status !== 'suspended') this.#settleReservation(parent.runId, child.maxSteps, runtime.lastRunRemaining ?? 0);
+      if (result.status !== 'suspended') this.#settleReservation(parent.runId, child.maxSteps, runtime.lastRunRemaining ?? child.maxSteps);
       settled = true;
       const output = result.status === 'suspended' ? { status: 'suspended', checkpointId: result.checkpoint?.checkpointId ?? result.checkpointId, approvalId: result.checkpoint?.pending?.approvalId ?? result.approvalId, decisionId: result.decisionId, evidenceId: result.evidenceId, expiresAt: result.checkpoint?.pending?.expiresAt ?? result.expiresAt, runId, lineage, result } : { status: 'delegated', runId, lineage, ...refs, result };
       return scrub(scrub(output, credential), parentCredential);
     } catch (error) {
-      if (!settled) this.#settleReservation(parent.runId, child.maxSteps, runtime.lastRunRemaining ?? 0);
+      if (!settled) this.#settleReservation(parent.runId, child.maxSteps, runtime.lastRunRemaining ?? child.maxSteps);
       throw error;
     } finally { this.#releaseRuntime(runtime); }
   }

@@ -52,7 +52,7 @@ export class GovernedRuntime {
     if (workloadToken) { this.credentials ??= new Map(); this.credentials.set(runId, workloadToken); }
     if (activeSkill) { this.activeSkills ??= new Map(); this.activeSkills.set(runId, activeSkill); }
     if (lineage) { this.lineages ??= new Map(); this.lineages.set(runId, state.context.lineage); }
-    try { this.emit('RUN_STARTED', { runId, sessionId, ...(lineage ? { lineage: state.context.lineage } : {}) }); return await this.loop(state); } finally { this.#finishRun(state, runId); }
+    try { this.emit('RUN_STARTED', { runId, sessionId, ...(lineage ? { lineage: state.context.lineage } : {}) }); const result = await this.loop(state); if (result?.status === 'suspended') this.suspendedRuns ??= new Set(), this.suspendedRuns.add(runId); return result; } finally { this.#finishRun(state, runId); }
   }
   registerRun(state, extra = {}) {
     const runs = activeRuns.get(this); const id = state.context.runId;
@@ -132,7 +132,12 @@ export class GovernedRuntime {
     if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
     let started = false; let completed = false;
     try {
-      return await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, workloadToken: options.workloadToken, beforeHandler: async () => { await this.checkpointStore.claimResuming(checkpointId); started = true; }, afterHandler: async () => { if (!started) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId }); completed = true; } });
+      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, workloadToken: options.workloadToken, beforeHandler: async () => { await this.checkpointStore.claimResuming(checkpointId); started = true; }, afterHandler: async () => { if (!started) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId }); completed = true; } });
+      if (started && !completed) {
+        await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });
+        completed = true;
+      }
+      return result;
     } catch (error) {
       if (started && !completed) {
         try { await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId }); } catch { /* keep the claim closed to the retry path only when the write succeeds */ }
@@ -159,10 +164,10 @@ export class GovernedRuntime {
     if (state.context.lineage) { this.lineages ??= new Map(); this.lineages.set(state.context.runId, state.context.lineage); }
     try {
       const result = await this.tool(state, toolCall, approval, options.beforeHandler, options.afterHandler);
-      if (result.status === 'suspended') return await this.suspend(state, toolCall, remainingCalls, result);
+      if (result.status === 'suspended') { const suspended = await this.suspend(state, toolCall, remainingCalls, result); this.suspendedRuns ??= new Set(); this.suspendedRuns.add(state.context.runId); return suspended; }
       for (let i = 0; i < remainingCalls.length; i++) {
         const next = await this.tool(state, remainingCalls[i]);
-        if (next.status === 'suspended') return await this.suspend(state, remainingCalls[i], remainingCalls.slice(i + 1), next);
+        if (next.status === 'suspended') { const suspended = await this.suspend(state, remainingCalls[i], remainingCalls.slice(i + 1), next); this.suspendedRuns ??= new Set(); this.suspendedRuns.add(state.context.runId); return suspended; }
       }
       return await this.loop(state);
     } catch (error) { this.emit('RUN_ERROR', { runId: state.context.runId, message: error.message, ...errorRefs(error) }); throw error; } finally { this.#finishRun(state, state.context.runId); }
@@ -232,7 +237,7 @@ export class GovernedRuntime {
         if (!calls.length) { this.emit('RUN_FINISHED', { runId: state.context.runId, ...refs }); return { status: 'finished', message, ...refs }; }
         for (let i = 0; i < calls.length; i++) {
           const result = await this.tool(state, calls[i]);
-          if (result.status === 'suspended') return await this.suspend(state, calls[i], calls.slice(i + 1), result);
+          if (result.status === 'suspended') { const suspended = await this.suspend(state, calls[i], calls.slice(i + 1), result); this.suspendedRuns ??= new Set(); this.suspendedRuns.add(state.context.runId); return suspended; }
         }
       }
       throw new Error('Run step cap exceeded');
@@ -245,7 +250,8 @@ export class GovernedRuntime {
     this.credentials?.delete(runId); this.lineages?.delete(runId); this.activeSkills?.delete(runId);
     if (finished) finished.clearCredential?.();
     activeRuns.get(this).delete(runId);
-    this.dispatcher.releaseRun?.(runId);
+    if (!this.suspendedRuns?.has(runId)) this.dispatcher.releaseRun?.(runId);
+    else this.suspendedRuns.delete(runId);
   }
 }
 function boundArguments(dispatcher, toolName, args, context) { try { return dispatcher.handlers.get(toolName)?.normalize?.(args, context) ?? args; } catch { return args; } }

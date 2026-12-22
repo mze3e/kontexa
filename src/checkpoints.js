@@ -19,7 +19,7 @@ export class InMemoryCheckpointStore {
   async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async releaseResuming(id) { const item = this.items[id]; if (!item || item.status !== 'resuming') throw new Error('Checkpoint state conflict'); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async markApproved(id, resolution) { return transition(this.items, id, 'approved', resolution); }
-  async claimResuming(id) { return transition(this.items, id, 'resuming', {}); }
+  async claimResuming(id) { return transition(this.items, id, 'resuming', this.items[id]?.resolution ?? {}); }
   async markResumed(id, resolution) { return transition(this.items, id, 'resumed', resolution); }
   async markClosed(id, status, resolution) { if (!['denied', 'expired', 'cancelled'].includes(status)) throw new Error('Invalid closed status'); return transition(this.items, id, status, resolution); }
 }

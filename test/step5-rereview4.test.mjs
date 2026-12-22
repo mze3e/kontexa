@@ -179,14 +179,12 @@ test('new defect 4: finished Kognos runs release their sessions', async t => {
     json(res, { jsonrpc: '2.0', id: body.id, result: { ok: true } });
   });
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
-  registerKognosTools(dispatcher, { proxyUrl: `${url}/mcp`, profile: { workspaceRoot: '.', allowedHosts: [`127.0.0.1:${new URL(url).port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true } });
+  const client = new KognosClient({ dispatcher, proxyUrl: `${url}/mcp`, profile: { workspaceRoot: '.', allowedHosts: [`127.0.0.1:${new URL(url).port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true } });
+  client.register();
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
-  const released = [];
-  const release = dispatcher.releaseRun.bind(dispatcher);
-  dispatcher.releaseRun = runId => { released.push(runId); release(runId); };
   await runtime.run({ messages: [], model: 'm', runId: 'run-a', workloadToken: 'tok', purpose: 'research' });
   await runtime.run({ messages: [], model: 'm', runId: 'run-b', workloadToken: 'tok', purpose: 'research' });
-  assert.deepEqual(released, ['run-a', 'run-b']);
+  assert.equal(client.sessions.size, 0);
 });
 
 test('new defect 5: an open routine approval is hidden until Kognita decides', async t => {
@@ -257,10 +255,11 @@ test('approval proof survives an inbox retry after the claim', async () => {
   await store.save({ checkpointId: 'cp', runId: 'run', sessionId: 's', agentId: 'a', approvalId: 'ap', decisionId: 'decision', evidenceId: 'evidence-real', toolName: 'pay', toolArgs: {}, argumentsHash: 'h', status: 'pending', resumePayload: { state: { context: { agentId: 'a', runId: 'run' } }, pending: { argumentsHash: 'h' } } });
   let seen;
   let fail = true;
-  const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: { decide: async request => ({ ...request, accepted: true, approval: 'proof-token' }), verify: async () => ({ approved: true }) }, resume: async (_id, proof) => { seen = proof; if (fail) { fail = false; throw new Error('outage'); } return { ok: true }; } });
+  const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: { decide: async request => ({ ...request, accepted: true, approval: 'proof-token' }), verify: async () => ({ approved: true }) }, resume: async (id, proof) => { await store.claimResuming(id); seen = proof; if (fail) { fail = false; await store.releaseResuming(id); throw new Error('outage'); } return { ok: true }; } });
   assert.equal((await inbox.decide('cp', { decision: 'approve' }, { name: 'Pat' })).runOutcome, 'error');
   assert.equal((await inbox.decide('cp', { decision: 'approve' }, { name: 'Pat' })).runOutcome, 'resumed');
   assert.equal(seen, 'proof-token');
+  assert.equal((await store.get('cp'))?.resolution?.approval, 'proof-token');
 });
 
 test('routine payment is not repeated after a checkpoint write fails', async t => {
@@ -310,9 +309,14 @@ test('lost skill approval ignores tool events from another run', async t => {
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, dispatcher, gateway: new KognitaGatewayClient({ gatewayUrl: url }), skillRegistry: registry, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
   const suspended = await runtime.run({ messages: [], model: 'm', runId: 'skill-run', workloadToken: 'tok', purpose: 'research', skill: { name: 'sample', version: '1.0.0', sha256 }, profileHash: profile.profileHash });
   const other = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, dispatcher, gateway: new KognitaGatewayClient({ gatewayUrl: url }), events: runtime.events });
-  const pending = other.run({ messages: [], model: 'm', runId: 'other-run', workloadToken: 'tok', purpose: 'research', profileHash: profile.profileHash });
-  await assert.rejects(runtime.resumeFromCheckpoint(suspended.checkpointId ?? suspended.checkpoint?.checkpointId, 'proof', { workloadToken: 'tok' }));
-  await pending.catch(() => {});
+  let releaseSkill;
+  const skillWaiting = new Promise(resolve => { releaseSkill = resolve; });
+  const skillComplete = runtime.gateway.complete.bind(runtime.gateway);
+  runtime.gateway.complete = async (...args) => { releaseSkill(); await new Promise(resolve => setTimeout(resolve, 30)); return skillComplete(...args); };
+  const resume = runtime.resumeFromCheckpoint(suspended.checkpointId ?? suspended.checkpoint?.checkpointId, 'proof', { workloadToken: 'tok' });
+  await skillWaiting;
+  await other.run({ messages: [], model: 'm', runId: 'other-run', workloadToken: 'tok', purpose: 'research', profileHash: profile.profileHash }).catch(() => {});
+  await assert.rejects(resume);
   const id = suspended.checkpointId ?? suspended.checkpoint?.checkpointId;
   assert.equal((await store.get(id))?.status, 'approved');
 });
@@ -338,11 +342,17 @@ test('lost delegation result: approving a child while the parent is running stil
   const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Act with approval', stepCap: 6 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher, checkpointStore: store, approvalAdapter: adapter });
   const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter });
   const authority = { purpose: 'research', subject: 's', allowedTools: ['x'], scopes: [], entitlements: [], permissions: [], sandboxProfile: profile, profileHash: profile.profileHash, useCase: 'research' };
-  const suspended = await runtime.run({ messages: [], model: 'm', runId: 'parent-run', workloadToken: 'parent-token', purpose: 'research', subject: 's', profileHash: profile.profileHash, sandboxProfile: profile, allowedTools: ['x'], scopes: [], entitlements: [], permissions: [], decisionId: 'decision', evidenceId: 'evidence-real' });
   let delegated;
   const original = runtime.gateway.complete.bind(runtime.gateway);
   runtime.gateway.complete = async (body, context) => {
     if (context.agentId === 'parent' && !delegated) delegated = runner.delegate({ parentHandle: runtime.getActiveRunHandle(context.runId), child: { ...authority, agentId: 'child', maxSteps: 2, messages: [], model: 'm' }, workloadToken: 'parent-token', childWorkloadToken: 'child-token' });
+    return original(body, context);
+  };
+  const suspended = await runtime.run({ messages: [], model: 'm', runId: 'parent-run', workloadToken: 'parent-token', purpose: 'research', subject: 's', profileHash: profile.profileHash, sandboxProfile: profile, allowedTools: ['x'], scopes: [], entitlements: [], permissions: [], decisionId: 'decision', evidenceId: 'evidence-real' });
+  let releaseParent;
+  const parentHold = new Promise(resolve => { releaseParent = resolve; });
+  runtime.gateway.complete = async (body, context) => {
+    if (context.agentId === 'parent') await parentHold;
     return original(body, context);
   };
   const resume = runtime.resumeFromCheckpoint(suspended.checkpoint.checkpointId, 'proof', { workloadToken: 'parent-token' });
@@ -350,6 +360,7 @@ test('lost delegation result: approving a child while the parent is running stil
   const pending = await delegated;
   const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, delegationRunner: runner, runtime, workloadTokenProvider: async () => ({ workloadToken: 'parent-token', childWorkloadToken: 'child-token' }) });
   const decided = await inbox.decide(pending.checkpointId, { decision: 'approve' }, { name: 'Pat' });
+  releaseParent();
   assert.equal(decided.runOutcome, 'resumed');
   assert.equal(decided.run.status, 'delegated');
   await resume;

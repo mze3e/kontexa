@@ -132,9 +132,11 @@ export class KognosClient {
       if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
       validateArgs(name, args, context, this.profile.maxFileBytes);
     }, (args, context) => name === 'get_context_pack' && args.purpose === undefined ? { ...args, purpose: context.purpose } : args, { bindingType: 'remote' });
+    const previous = this.dispatcher.releaseRun?.bind(this.dispatcher);
+    this.dispatcher.releaseRun = runId => { previous?.(runId); this.releaseRun(runId); };
   }
   proposeMemory(kind, payload, context, approval) { return this.call('propose', { kind, payload }, context, approval); }
-  releaseRun(runId) { for (const key of [...this.sessions.keys()]) if (JSON.parse(key)[0] === runId) { this.sessions.delete(key); this.liveRuns?.delete(key); } }
+  releaseRun(runId) { for (const key of [...this.sessions.keys()]) { try { if (JSON.parse(key)[0] === runId) { this.sessions.delete(key); this.liveRuns?.delete(key); } } catch { /* ignore non-session keys */ } } }
   holdRun(runId, agentId, principalId) { this.liveRuns ??= new Set(); this.liveRuns.add(JSON.stringify([runId, agentId, principalId ?? null])); }
   async #invoke(toolName, args, context) {
     if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
