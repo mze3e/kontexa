@@ -316,3 +316,44 @@ test('remaining review items: header citations, tokens, late validation, bearer,
   await parentRuntime.run({ ...parent, messages: [], model: 'm', workloadToken: 'parent-token' });
   assert.equal(decisions, 0);
 });
+
+test('remaining review items: denied delegation resume, released child runtimes, and in-use sessions', async t => {
+  const url = await listen(t, async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw || '{}');
+    if (req.url.includes('/chat/')) return res.end(JSON.stringify({ ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] }));
+    if (req.url.includes('/verify')) return res.end(JSON.stringify({ ...body, approved: false, status: 'denied', approver: 'Pat' }));
+    if (body.toolName === 'agent.delegate') return res.end(JSON.stringify({ ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'approval', expiresAt: '2099-01-01T00:00:00Z' }));
+    if (req.url === '/mcp') { res.setHeader('Mcp-Session-Id', 'live'); return res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} })); }
+    return res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' }));
+  });
+  const store = new InMemoryCheckpointStore();
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const adapter = { verify: async request => ({ ...request, approved: false, status: 'denied', approver: 'Pat' }) };
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, dispatcher, gateway: new KognitaGatewayClient({ gatewayUrl: url }), checkpointStore: store, approvalAdapter: adapter });
+  const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter });
+  const profile = createEnvironmentProfile({ workspaceRoot: process.cwd() });
+  const authority = { purpose: 'research', subject: 's', allowedTools: [], scopes: [], entitlements: [], permissions: [], sandboxProfile: profile, profileHash: profile.profileHash, useCase: 'research' };
+  const parent = { ...authority, agentId: 'parent', runId: 'deny-resume', sessionId: 's', decisionId: 'd', evidenceId: 'e' };
+  const child = { ...authority, agentId: 'child', maxSteps: 1, messages: [], model: 'm' };
+  let suspended;
+  const original = runtime.gateway.complete;
+  runtime.gateway.complete = async (body, context) => {
+    if (context.runId !== parent.runId) return original.call(runtime.gateway, body, context);
+    suspended = await runner.delegate({ parentHandle: runtime.getActiveRunHandle(parent.runId), child, workloadToken: 'parent-token', childWorkloadToken: 'child-token' });
+    return { ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] };
+  };
+  await runtime.run({ ...parent, messages: [], model: 'm', workloadToken: 'parent-token' });
+  await assert.rejects(runner.resumeDelegation({ checkpointId: suspended.checkpointId, approvalId: 'approval', workloadToken: 'parent-token', childWorkloadToken: 'child-token', approval: 'proof' }), /denied/);
+  assert.equal((await store.get(suspended.checkpointId)).status, 'denied');
+  assert.equal(runner.runtimes.length, 1);
+
+  const client = new KognosClient({ dispatcher: new GovernedToolDispatcher({ proxyUrl: url }), proxyUrl: `${url}/mcp`, profile: { workspaceRoot: '.', allowedHosts: [`127.0.0.1:${new URL(url).port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true } });
+  client.register();
+  const liveKey = JSON.stringify(['live-run', 'agent', null]);
+  client.sessions.set(liveKey, 'live');
+  for (let i = 0; i < 64; i++) client.sessions.set(`idle-${i}`, `s-${i}`);
+  client.activeSessions.add(liveKey);
+  await client.call('health', {}, { ...identity, runId: 'other-run' });
+  assert.equal(client.sessions.has(liveKey), true);
+});
