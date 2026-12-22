@@ -22,3 +22,6 @@ export * from './runtime.js';
 
 export * from './checkpoints.js';
 export * from './approvals.js';
+export * from './sandbox.js';
+export * from './secrets.js';
+export * from './tools.js';
