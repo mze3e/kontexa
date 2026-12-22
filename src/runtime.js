@@ -128,7 +128,7 @@ export class GovernedRuntime {
     const context = { ...record.resumePayload.state.context, ...(options.workloadToken ? { workloadToken: options.workloadToken } : {}) };
     const verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval: approvalTokenOrVerification, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: argumentsHash(record.toolArgs) }, context);
     if (verified.decisionId !== record.decisionId || verified.evidenceId !== record.evidenceId || String(verified.approvalId) !== String(record.approvalId) || verified.runId !== record.runId || verified.agentId !== record.agentId || verified.toolName !== record.toolName || verified.argumentsHash !== argumentsHash(record.toolArgs)) throw new Error('Kognita did not verify the approval');
-    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); throw new Error(`Approval ${verified.status}`); }
+    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.dispatcher.releaseRun?.(record.runId); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
     let started = false; let completed = false;
     try {

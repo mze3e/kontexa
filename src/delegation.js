@@ -78,8 +78,10 @@ export class DelegationRunner {
     if (verified.approved !== true || typeof verified.approver !== 'string' || !verified.approver.trim() || String(verified.approvalId) !== String(record.approvalId) || verified.argumentsHash !== record.argumentsHash) throw new Error('Kognita did not verify the approval');
     const refs = { decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, approvalId: record.approvalId, outcome: 'ALLOW' };
     await this.checkpointStore.claimResuming(checkpointId);
-    try { return await this.execute(parent, child, lineage, runId, refs, credential, workloadToken, restricted); }
-    finally { await this.checkpointStore.markResumed(checkpointId, { decisionId: refs.decisionId, evidenceId: refs.evidenceId }); }
+    let closed = false; let settled = false;
+    const close = async () => { if (closed) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: refs.decisionId, evidenceId: refs.evidenceId }); closed = true; };
+    try { const result = await this.execute(parent, child, lineage, runId, refs, credential, workloadToken, restricted, close); settled = true; if (!closed) await close(); return result; }
+    catch (error) { if (!closed && !settled) await this.checkpointStore.releaseResuming(checkpointId); throw error; }
   }
   restrictedDispatcher(child) {
     const source = this.runtime;
@@ -131,8 +133,9 @@ export class DelegationRunner {
   #releaseRuntime(runtime) {
     this.runtimes = this.runtimes.filter(item => item !== runtime);
   }
-  async execute(parent, child, lineage, runId, refs, credential, parentCredential, restricted) {
+  async execute(parent, child, lineage, runId, refs, credential, parentCredential, restricted, beforeTool) {
     const runtime = this.childRuntime(child, restricted);
+    if (beforeTool) runtime.toolGuards = new Map([[runId, beforeTool]]);
     let settled = false;
     try {
       const result = await runtime.run({ messages: child.messages, model: child.model, tools: child.tools, skill: child.skill, runId, sessionId: randomUUID(), workloadToken: credential, lineage, rootRunId: lineage.rootRunId, delegationDepth: lineage.delegationDepth, purpose: parent.purpose, subject: parent.subject, principalId: parent.principalId, location: parent.location, allowedTools: child.allowedTools, scopes: child.scopes, entitlements: child.entitlements, permissions: child.permissions, maxSteps: child.maxSteps, profileHash: child.profileHash, sandboxProfile: child.sandboxProfile, decisionId: refs.decisionId, evidenceId: refs.evidenceId });

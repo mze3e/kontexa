@@ -193,15 +193,24 @@ test('tool marker ignores a claim owned by another nonce', async t => {
   registry.register({ routineId: 'pay', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 2, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   const runner = new RoutineRunner({ registry, dispatcher, runtime, dedupFilePath: path });
-  const original = runtime.gateway.complete.bind(runtime.gateway);
+  const original = runtime.gateway.complete.bind(runtime.gateway); let otherPaid = true;
   runtime.gateway.complete = async (...args) => {
     const response = await original(...args);
-    await runner.dedupStore.locked(store => { for (const item of Object.values(store.items)) if (item?.state === 'claimed') item.nonce = 'other-owner'; }, true);
+    await runner.dedupStore.locked(store => { for (const item of Object.values(store.items)) if (item?.state === 'claimed' && item.nonce !== 'other-owner') { item.nonce = 'other-owner'; item.toolRan = otherPaid; } }, true);
     return response;
   };
   const result = await runner.fire({ routineId: 'pay', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
   assert.notEqual(result.status, 'fired');
   assert.equal(payments, 0);
+  const saved = await runner.dedupStore.locked(store => store.items[result.idempotencyKey]);
+  assert.equal(saved.nonce, 'other-owner');
+  assert.equal(saved.toolRan, true);
+  assert.equal(result.retryable, false);
+  assert.notEqual((await runner.fire({ routineId: 'pay', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' })).status, 'fired');
+  otherPaid = false;
+  const second = await runner.fire({ routineId: 'pay', triggerId: 't2', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  const other = await runner.dedupStore.locked(store => store.items[second.idempotencyKey]);
+  assert.equal(other.nonce, 'other-owner'); assert.equal(other.toolRan, false); assert.equal(payments, 0);
 });
 
 test('one-minute schedules near the slot edge keep jittered runs', async t => {
@@ -212,14 +221,16 @@ test('one-minute schedules near the slot edge keep jittered runs', async t => {
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   let calls = 0;
   runtime.run = async () => { calls++; return { status: 'finished' }; };
-  let now = Date.parse('2026-12-22T09:00:55Z');
-  const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
-  for (let i = 0; i < 6; i++) {
-    const scheduled = Date.parse('2026-12-22T09:00:55Z') + i * 60000 + (i % 2 ? -200 : 200);
-    now = Math.max(now, scheduled);
-    assert.equal((await runner.fire({ routineId: 'min', scheduledAt: new Date(scheduled).toISOString(), workloadToken: 'valid' })).status, 'fired');
+  for (const jitter of [200, 500, 1000]) {
+    let now = Date.parse('2026-12-22T09:00:55Z');
+    const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
+    for (let i = 0; i < 200; i++) {
+      const scheduled = Date.parse('2026-12-22T09:00:55Z') + i * 60000 + (i % 2 ? -jitter : jitter);
+      now = Math.max(now, scheduled);
+      assert.equal((await runner.fire({ routineId: 'min', scheduledAt: new Date(scheduled).toISOString(), workloadToken: 'valid' })).status, 'fired');
+    }
   }
-  assert.equal(calls, 6);
+  assert.equal(calls, 600);
 });
 
 test('a daily retry with a later time keeps the next day', async t => {
@@ -231,10 +242,117 @@ test('a daily retry with a later time keeps the next day', async t => {
   let fail = true;
   runtime.run = async () => { if (fail) { fail = false; throw new Error('crash'); } return { status: 'finished' }; };
   let now = Date.parse('2026-12-22T09:00:00Z');
-  const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
+  const dir = await mkdtemp(join(tmpdir(), 'crash-slot-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'dedup.json');
+  let runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now, dedupFilePath: path });
   assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-22T09:00:00Z', workloadToken: 'valid' })).status, 'failed');
+  await runner.dedupStore.locked(store => { for (const item of Object.values(store.items)) if (item?.state === 'retryable') { item.state = 'claimed'; item.claimedAt = '2000-01-01T00:00:00Z'; } }, true);
+  runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now, dedupFilePath: path });
   now = Date.parse('2026-12-22T09:30:00Z');
   assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-22T09:30:00Z', workloadToken: 'valid' })).status, 'fired');
   now = Date.parse('2026-12-23T09:00:00Z');
   assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-23T09:00:00Z', workloadToken: 'valid' })).status, 'fired');
+});
+
+test('a used routine approval stays closed when its tool requests another approval and the close write fails', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'nested-approval-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  let toolApprovals = 0;
+  const url = await listen(t, async (req, res) => {
+    const body = await read(req);
+    if (req.url.includes('/chat/')) return json(res, { ...refs, choices: [{ message: { role: 'assistant', tool_calls: [{ id: 'c', function: { name: 'pay', arguments: '{}' } }] } }] });
+    if (body.toolName === 'routine.trigger') return json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'routine-ap' });
+    if (body.toolName === 'pay') return json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++toolApprovals}` });
+    json(res, { ...refs, outcome: 'ALLOW' });
+  });
+  for (const dedupFilePath of [undefined, join(dir, 'dedup.json')]) {
+    const store = new InMemoryCheckpointStore();
+    const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); dispatcher.register('pay', () => 'paid', 'p');
+    const registry = new RoutineRegistry(); registry.register({ routineId: 'pay', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 2, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
+    const adapter = { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) };
+    const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher, checkpointStore: store, approvalAdapter: adapter });
+    const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter, dedupFilePath });
+    const pending = await runner.fire({ routineId: 'pay', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+    const close = store.markResumed.bind(store); let fail = true;
+    store.markResumed = async (...args) => { if (fail) { fail = false; throw new Error('write failed'); } return close(...args); };
+    const before = toolApprovals;
+    await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }));
+    const state = await store.get(pending.checkpointId);
+    assert.ok(['resuming', 'resumed'].includes(state.status));
+    if (state.status === 'resuming') { await store.recoverResuming(pending.checkpointId, 0); await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' })); }
+    assert.equal(toolApprovals, before + 1);
+    assert.equal((await store.listPending()).filter(item => item.toolName === 'pay').length, 1);
+  }
+});
+
+test('dedup write failure releases a routine approval for retry', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'resume-lock-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const url = await listen(t, async (req, res) => { await read(req); json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'ap' }); });
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const registry = new RoutineRegistry(); registry.register({ routineId: 'job', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'event', eventName: 'event', schema: { value: 'string' } } });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher }); runtime.run = async () => ({ status: 'finished' });
+  const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, dedupFilePath: join(dir, 'd'), approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
+  const pending = await runner.fire({ routineId: 'job', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  const locked = runner.dedupStore.locked.bind(runner.dedupStore); runner.dedupStore.locked = async () => { throw new Error('disk'); };
+  await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }));
+  assert.equal((await store.get(pending.checkpointId)).status, 'approved');
+  runner.dedupStore.locked = locked;
+  assert.equal((await runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' })).status, 'fired');
+});
+
+test('inbox reports a failed approved run as an error', async () => {
+  const store = new InMemoryCheckpointStore();
+  await store.save({ checkpointId: 'cp-fail', runId: 'r', agentId: 'a', approvalId: 'ap', decisionId: 'd', evidenceId: 'e', toolName: 'x', argumentsHash: 'h', status: 'pending' });
+  const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: { decide: async request => ({ ...request, accepted: true }), verify: async () => ({}) }, resume: async () => ({ status: 'failed', retryable: true }) });
+  const result = await inbox.decide('cp-fail', { decision: 'approve' }, { name: 'Pat' });
+  assert.equal(result.runOutcome, 'error'); assert.equal(result.retryable, true);
+});
+
+test('retrying a failed promoted edge slot uses the same slot', async t => {
+  const url = await listen(t, async (req, res) => { await read(req); json(res, { ...refs, outcome: 'ALLOW' }); });
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); const registry = new RoutineRegistry();
+  registry.register({ routineId: 'min', purpose: 'research', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 60000 } });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
+  let calls = 0; runtime.run = async () => { if (++calls === 2) throw new Error('outage'); return { status: 'finished' }; };
+  let now = Date.parse('2026-12-22T09:00:55.200Z'); const runner = new RoutineRunner({ registry, dispatcher, runtime, now: () => now });
+  assert.equal((await runner.fire({ routineId: 'min', scheduledAt: new Date(now).toISOString(), workloadToken: 'valid' })).status, 'fired');
+  now += 59600; const scheduledAt = new Date(now).toISOString();
+  assert.equal((await runner.fire({ routineId: 'min', scheduledAt, workloadToken: 'valid' })).status, 'failed');
+  assert.equal((await runner.fire({ routineId: 'min', scheduledAt, workloadToken: 'valid' })).status, 'fired');
+});
+
+test('denying a Kognos approval releases the registered client session', async t => {
+  const url = await listen(t, async (req, res) => {
+    const body = await read(req);
+    if (req.url.includes('/chat/')) return json(res, { ...refs, choices: [{ message: { role: 'assistant', tool_calls: [{ id: 'c', function: { name: 'health', arguments: '{}' } }] } }] });
+    if (req.url === '/v1/decide') return json(res, { ...refs, outcome: 'ALLOW' });
+    res.setHeader('Mcp-Session-Id', 'session');
+    json(res, { jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'HUMAN_APPROVAL', data: { outcome: 'HUMAN_APPROVAL', approval_id: 9, evidence_id: 3 } } }, 403);
+  });
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  const client = new KognosClient({ dispatcher, proxyUrl: `${url}/mcp`, profile: { workspaceRoot: '.', allowedHosts: [`127.0.0.1:${new URL(url).port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true } }); client.register();
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'agent', useCase: 'research', authorityLevel: 'Act with approval', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher, checkpointStore: store });
+  const run = await runtime.run({ messages: [], model: 'm', runId: 'run', workloadToken: 'tok', purpose: 'research' });
+  assert.equal(client.sessions.size, 1);
+  const inbox = new ApprovalInbox({ checkpointStore: store, runtime, approvalAdapter: { decide: async request => ({ ...request, accepted: true }) } });
+  await inbox.decide(run.checkpoint.checkpointId, { decision: 'deny' }, { name: 'Pat' });
+  assert.equal(client.sessions.size, 0);
+});
+
+test('approved delegation retries an outage before a tool but closes before side effects', async () => {
+  const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: 'http://localhost' });
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: 'http://localhost' }), dispatcher });
+  const adapter = { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) };
+  const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter });
+  const payload = { kind: 'delegation', parent: { agentId: 'parent', useCase: 'research', runId: 'r', sessionId: 's', purpose: 'research', subject: 's' }, child: { allowedTools: [] }, lineage: { rootAgentId: 'parent' }, runId: 'child' };
+  const setup = id => store.save({ checkpointId: id, kind: 'delegation', runId: 'r', agentId: 'parent', approvalId: 'ap', decisionId: 'd', evidenceId: 'e', toolName: 'agent.delegate', argumentsHash: 'hash', status: 'approved', resumePayload: payload });
+  const args = id => ({ checkpointId: id, approvalId: 'ap', workloadToken: 'parent-token', childWorkloadToken: 'child-token' });
+  await setup('outage'); let attempts = 0;
+  runner.execute = async () => { if (++attempts === 1) throw new Error('model outage'); return { status: 'delegated' }; };
+  await assert.rejects(runner.resumeDelegation(args('outage')), /outage/);
+  assert.equal((await store.get('outage')).status, 'approved');
+  assert.equal((await runner.resumeDelegation(args('outage'))).status, 'delegated');
+  await setup('side-effect'); runner.execute = async (...parameters) => { await parameters.at(-1)(); throw new Error('after tool'); };
+  await assert.rejects(runner.resumeDelegation(args('side-effect')), /after tool/);
+  assert.equal((await store.get('side-effect')).status, 'resumed');
+  await assert.rejects(runner.resumeDelegation(args('side-effect')));
 });
