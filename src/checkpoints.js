@@ -17,6 +17,7 @@ export class InMemoryCheckpointStore {
   async findByApprovalId(id) { const matches = Object.values(this.items).filter(item => String(item.approvalId) === String(id)); return copy(matches.find(item => ['pending', 'approved', 'resuming'].includes(item.status)) ?? matches[0] ?? null); }
   async listPending(filter = {}) { for (const item of Object.values(this.items)) if (['pending', 'approved'].includes(item.status) && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) transition(this.items, item.checkpointId, 'expired', {}); return copy(Object.values(this.items).filter(item => ['pending', 'approved'].includes(item.status) && Object.entries(filter).every(([key, value]) => item[key] === value))); }
   async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
+  async releaseResuming(id) { const item = this.items[id]; if (!item || item.status !== 'resuming') throw new Error('Checkpoint state conflict'); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async markApproved(id, resolution) { return transition(this.items, id, 'approved', resolution); }
   async claimResuming(id) { return transition(this.items, id, 'resuming', {}); }
   async markResumed(id, resolution) { return transition(this.items, id, 'resumed', resolution); }
@@ -45,6 +46,7 @@ export class FileCheckpointStore {
   findByApprovalId(id) { return this.locked(s => s.findByApprovalId(id)); }
   listPending(filter) { return this.locked(s => s.listPending(filter), true); }
   recoverResuming(id, staleMs) { return this.locked(s => s.recoverResuming(id, staleMs), true); }
+  releaseResuming(id) { return this.locked(s => s.releaseResuming(id), true); }
   markApproved(id, resolution) { return this.locked(s => s.markApproved(id, resolution), true); }
   claimResuming(id) { return this.locked(s => s.claimResuming(id), true); }
   markResumed(id, resolution) { return this.locked(s => s.markResumed(id, resolution), true); }

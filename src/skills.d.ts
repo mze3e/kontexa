@@ -7,5 +7,5 @@ export declare class SkillRegistry {
   register(manifest: SkillManifest): Readonly<SkillManifest>;
   resolve(name: string, version: string, expectedHash: string): Readonly<SkillManifest>;
   activate(input: { name: string; version: string; sha256: string; context: SkillContext; allowedTools: string[]; dispatcher: GovernedToolDispatcher; checkpointStore?: import('./checkpoints.js').CheckpointStore; continuation?: Record<string, unknown> }): Promise<({ status: 'activated'; skill: Readonly<SkillManifest> } | { status: 'suspended' | 'blocked'; checkpointId?: string; approvalId?: string; expiresAt?: string }) & DecisionReferences>;
-  resumeActivation(checkpointId: string, input: { checkpointStore: import('./checkpoints.js').CheckpointStore; approvalAdapter: import('./approvals.js').ApprovalAdapter; workloadToken: string; approval?: unknown }): Promise<{ status: 'activated'; skill: Readonly<SkillManifest> } & DecisionReferences>;
+  resumeActivation(checkpointId: string, input: { checkpointStore: import('./checkpoints.js').CheckpointStore; approvalAdapter: import('./approvals.js').ApprovalAdapter; workloadToken: string; approval?: unknown; complete?: boolean }): Promise<{ status: 'activated'; skill: Readonly<SkillManifest> } & DecisionReferences>;
 }

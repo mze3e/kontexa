@@ -146,12 +146,12 @@ test('strict validation, purpose binding and transport metadata', async t => {
 });
 
 test('proxy governance denials are not handler failures', async t => {
-  const f = await fixture(t, { mcp: (_req, res, body) => res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { data: { outcome: 'DENY' } } })) });
+  const f = await fixture(t, { mcp: (_req, res, body) => res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { data: { governance: { outcome: 'DENY' } } } })) });
   await assert.rejects(f.client.call('health', {}, context), error => error.outcome === 'DENY' && error.evolveBoundary === 'Never do');
 });
 
 test('proxy can require human approval', async t => {
-  const f = await fixture(t, { mcp: (_req, res, body) => res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { outcome: 'HUMAN_APPROVAL', approvalId: 'proxy-approval' } })) });
+  const f = await fixture(t, { mcp: (_req, res, body) => res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { governance: { outcome: 'HUMAN_APPROVAL', approvalId: 'proxy-approval' } } })) });
   const result = await f.client.call('health', {}, context);
   assert.equal(result.status, 'suspended'); assert.equal(result.checkpoint.approvalId, 'proxy-approval');
 });
@@ -168,7 +168,7 @@ test('context is frozen across the asynchronous decision', async t => {
 
 test('proxy governance in structured and text MCP responses suspends runtime', async t => {
   const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
-  for (const result of [{ structuredContent: { decision: 'HUMAN_APPROVAL', approvalId: 'proxy' } }, { isError: true, content: [{ type: 'text', text: JSON.stringify({ status: 'HUMAN_APPROVAL', approvalId: 'proxy' }) }] }]) {
+  for (const result of [{ structuredContent: { governance: { decision: 'HUMAN_APPROVAL', approvalId: 'proxy' } } }, { isError: true, content: [{ type: 'text', text: JSON.stringify({ governance: { status: 'HUMAN_APPROVAL', approvalId: 'proxy' } }) }] }]) {
     const f = await fixture(t, { result, tool: 'health', args: {} }); const store = new InMemoryCheckpointStore();
     const runtime = new GovernedRuntime({ manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store });
     const outcome = await runtime.run({ model: 'm', messages: [], ...context }); assert.equal(outcome.status, 'suspended'); assert.equal((await store.get(outcome.checkpoint.checkpointId)).approvalId, 'proxy');
@@ -176,7 +176,7 @@ test('proxy governance in structured and text MCP responses suspends runtime', a
 });
 
 test('text MCP governance denial retains its typed boundary', async t => {
-  const f = await fixture(t, { result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ decision: 'DENY' }) }] } });
+  const f = await fixture(t, { result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ governance: { decision: 'DENY' } }) }] } });
   await assert.rejects(f.client.call('health', {}, context), e => e.outcome === 'DENY' && e.evolveBoundary === 'Never do' && !e.handlerFailed);
 });
 

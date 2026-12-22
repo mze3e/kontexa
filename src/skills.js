@@ -34,7 +34,7 @@ export class SkillRegistry {
     }
     return governance.outcome === 'ALLOW' ? { status: 'activated', skill, ...governance } : { status: governance.outcome === 'HUMAN_APPROVAL' ? 'suspended' : 'blocked', ...governance };
   }
-  async resumeActivation(checkpointId, { checkpointStore, approvalAdapter, workloadToken, approval }) {
+  async resumeActivation(checkpointId, { checkpointStore, approvalAdapter, workloadToken, approval, complete = true }) {
     const record = await checkpointStore.get(checkpointId);
     if (!record || !['pending', 'approved'].includes(record.status) || record.toolName !== 'skill.activate' || record.resumePayload?.kind !== 'skill') throw new Error('Invalid skill checkpoint');
     const context = { ...record.resumePayload.context, workloadToken };
@@ -47,8 +47,9 @@ export class SkillRegistry {
     const verified = await approvalAdapter.verify(request, context);
     for (const key of ['approvalId', 'decisionId', 'evidenceId', 'runId', 'agentId', 'toolName', 'argumentsHash']) if (String(verified?.[key]) !== String(request[key])) throw new Error('Kognita approval mismatch');
     if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await checkpointStore.markClosed(checkpointId, verified.status, {}); throw new Error(`Approval ${verified.status}`); }
-    if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
-    await checkpointStore.claimResuming(checkpointId); await checkpointStore.markResumed(checkpointId, { decisionId: record.decisionId, evidenceId: record.evidenceId });
+    if (verified.approved !== true || typeof verified.approver !== 'string' || !verified.approver.trim()) throw new Error('Kognita did not verify the approval');
+    await checkpointStore.claimResuming(checkpointId);
+    if (complete) await checkpointStore.markResumed(checkpointId, { decisionId: record.decisionId, evidenceId: record.evidenceId });
     return { status: 'activated', skill, decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, evolveBoundary: record.evolveBoundary };
   }
 

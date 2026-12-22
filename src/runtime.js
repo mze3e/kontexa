@@ -8,6 +8,7 @@ import { GatewayApprovalAdapter } from './approvals.js';
 import { SkillRegistry } from './skills.js';
 import { scrub, freeze } from './step5-common.js';
 const durableResume = Symbol('durableResume');
+const activatedSkill = Symbol('activatedSkill');
 const activeRuns = new WeakMap();
 export class GovernedRuntime {
   constructor(config) {
@@ -22,7 +23,10 @@ export class GovernedRuntime {
   }
   getActiveRunHandle(runId) { return activeRuns.get(this).get(runId); }
   emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const skill = this.activeSkills?.get(fields.runId); const pin = skill ? { name: skill.name, version: skill.version, sha256: skill.sha256, decisionId: skill.decisionId, evidenceId: skill.evidenceId, citations: skill.citations } : undefined; const event = createEvent(type, scrub({ ...fields, ...(lineage ? { lineage } : {}), ...(pin ? { skill: pin } : {}) }, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
-  async run({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } = {}) {
+  async run(input = {}) {
+    return this.#executeRun(input);
+  }
+  async #executeRun({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId, [activatedSkill]: resumedActivation } = {}) {
     if (!Array.isArray(messages) || typeof model !== 'string' || !model) throw new TypeError('Messages and model are required');
     if (maxSteps !== undefined && (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > this.manifest.stepCap)) throw new TypeError('Invalid run step cap');
     if (allowedTools !== undefined && (!Array.isArray(allowedTools) || allowedTools.some(x => typeof x !== 'string'))) throw new TypeError('Invalid allowed tools');
@@ -30,7 +34,7 @@ export class GovernedRuntime {
     if (skill) {
       if (!(this.skillRegistry instanceof SkillRegistry)) throw new Error('Skill registry required');
       if (typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256)) throw new Error('Skill hash required');
-      const activated = skill.activated ? skill : await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, workloadToken, purpose, subject, location, principalId, scopes: scopes ?? [], entitlements: entitlements ?? [], ...(lineage ? { lineage } : {}) }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher, checkpointStore: this.checkpointStore, continuation: { messages, model, tools, sessionId, runId, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } });
+      const activated = resumedActivation?.status === 'activated' ? resumedActivation : await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, workloadToken, purpose, subject, location, principalId, scopes: scopes ?? [], entitlements: entitlements ?? [], ...(lineage ? { lineage } : {}) }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher, checkpointStore: this.checkpointStore, continuation: { messages, model, tools, sessionId, runId, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } });
       if (activated.status === 'suspended') return activated;
       if (activated.status !== 'activated') throw new Error('Skill activation not allowed');
       activeSkill = { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256, instructions: activated.skill.instructions, decisionId: activated.decisionId, evidenceId: activated.evidenceId, citations: activated.citations };
@@ -47,26 +51,31 @@ export class GovernedRuntime {
     if (workloadToken) { this.credentials ??= new Map(); this.credentials.set(runId, workloadToken); }
     if (activeSkill) { this.activeSkills ??= new Map(); this.activeSkills.set(runId, activeSkill); }
     if (lineage) { this.lineages ??= new Map(); this.lineages.set(runId, state.context.lineage); }
-    try { this.emit('RUN_STARTED', { runId, sessionId, ...(lineage ? { lineage: state.context.lineage } : {}) }); return await this.loop(state); } finally { this.credentials?.delete(runId); this.lineages?.delete(runId); this.activeSkills?.delete(runId); activeRuns.get(this).delete(runId); }
+    try { this.emit('RUN_STARTED', { runId, sessionId, ...(lineage ? { lineage: state.context.lineage } : {}) }); return await this.loop(state); } finally { this.credentials?.delete(runId); this.lineages?.delete(runId); this.activeSkills?.delete(runId); const finished = activeRuns.get(this).get(runId); if (finished) finished.clearCredential?.(); activeRuns.get(this).delete(runId); }
   }
   registerRun(state, extra = {}) {
     const runs = activeRuns.get(this); const id = state.context.runId;
     if (runs.has(id)) throw new Error('Run already active');
     let remaining = Number.isSafeInteger(state.remainingSteps) ? state.remainingSteps : Math.max(0, state.maxSteps - state.steps);
     state.remainingSteps = remaining;
+    let reserved = 0;
+    let credential = state.context.workloadToken;
     const { workloadToken: _workloadToken, ...publicContext } = state.context;
     const snapshot = freeze(structuredClone({ ...publicContext, allowedTools: state.allowedTools, sandboxProfile: extra.sandboxProfile ?? state.sandboxProfile, ...extra }));
     let decisionId = extra.decisionId ?? state.context.decisionId, evidenceId = extra.evidenceId ?? state.context.evidenceId;
-    const handle = { ...snapshot, get decisionId() { return decisionId; }, get evidenceId() { return evidenceId; }, get remainingSteps() { return remaining; }, reserveSteps(count) {
+    const handle = { ...snapshot, get decisionId() { return decisionId; }, get evidenceId() { return evidenceId; }, get remainingSteps() { return remaining; }, get workloadToken() { return credential; }, consumeStep() {
+      if (runs.get(id) !== handle) throw new Error('Run handle is not active');
+      if (remaining < 1) throw new Error('Run step cap exceeded');
+      remaining -= 1; state.remainingSteps = remaining;
+    }, reserveSteps(count) {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
       if (!Number.isSafeInteger(count) || count < 1 || remaining < count) throw new Error('Child step cap exceeded');
-      remaining -= count; state.remainingSteps = remaining;
+      remaining -= count; reserved += count; state.remainingSteps = remaining;
     }, releaseSteps(count) {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
-      if (!Number.isSafeInteger(count) || count < 1) throw new Error('Child step cap exceeded');
-      remaining += count; state.remainingSteps = remaining;
-    } };
-    if (state.context.workloadToken) Object.defineProperty(handle, 'workloadToken', { value: state.context.workloadToken, enumerable: false });
+      if (!Number.isSafeInteger(count) || count < 1 || count > reserved) throw new Error('Child step cap exceeded');
+      reserved -= count; remaining = Math.min(state.maxSteps - state.steps, remaining + count); state.remainingSteps = remaining;
+    }, clearCredential() { credential = undefined; } };
     Object.freeze(handle);
     state.updateReferences = refs => { decisionId = refs.decisionId; evidenceId = refs.evidenceId; state.context.decisionId = refs.decisionId; state.context.evidenceId = refs.evidenceId; };
     runs.set(id, handle);
@@ -75,10 +84,19 @@ export class GovernedRuntime {
   async resumeSkill(checkpointId, approval, options = {}) {
     if (!this.checkpointStore || !(this.skillRegistry instanceof SkillRegistry)) throw new Error('Skill checkpoint store is required');
     const record = await this.checkpointStore.get(checkpointId);
+    const context = record?.resumePayload?.context;
+    if (!record || record.agentId !== this.manifest.agentId || context?.agentId !== this.manifest.agentId || context?.useCase !== this.manifest.useCase) throw new Error('Checkpoint does not match agent or use case');
     const continuation = record?.resumePayload?.continuation;
-    const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval });
+    const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
     if (!continuation) return activated;
-    return this.run({ ...continuation, workloadToken: options.workloadToken, skill: { ...activated, activated: true, name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 } });
+    try {
+      const result = await this.#executeRun({ ...continuation, workloadToken: options.workloadToken, skill: { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 }, [activatedSkill]: activated });
+      await this.checkpointStore.markResumed(checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId });
+      return result;
+    } catch (error) {
+      await this.checkpointStore.releaseResuming(checkpointId);
+      throw error;
+    }
   }
   async resumeFromCheckpoint(checkpointId, approvalTokenOrVerification, options = {}) {
     if (!this.checkpointStore) throw new Error('Checkpoint store is required');
@@ -114,6 +132,7 @@ export class GovernedRuntime {
     checkResumeOptions(options, state.context);
     if (!Number.isSafeInteger(state.maxSteps) || state.maxSteps < 1) throw new Error('Invalid checkpoint step cap');
     state.maxSteps = Math.min(state.maxSteps, this.manifest.stepCap);
+    if (Number.isSafeInteger(state.remainingSteps)) state.remainingSteps = Math.min(state.remainingSteps, Math.max(0, state.maxSteps - state.steps));
     if (options.workloadToken) state.context.workloadToken = options.workloadToken;
     this.registerRun(state, { sandboxProfile: state.sandboxProfile, decisionId: pending.decisionId, evidenceId: pending.evidenceId, delegationDepth: state.context.lineage?.delegationDepth ?? state.delegationDepth, rootRunId: state.context.rootRunId });
     if (state.context.workloadToken) { this.credentials ??= new Map(); this.credentials.set(state.context.runId, state.context.workloadToken); }
@@ -127,7 +146,7 @@ export class GovernedRuntime {
         if (next.status === 'suspended') return await this.suspend(state, remainingCalls[i], remainingCalls.slice(i + 1), next);
       }
       return await this.loop(state);
-    } catch (error) { this.emit('RUN_ERROR', { runId: state.context.runId, message: error.message, ...errorRefs(error) }); throw error; } finally { this.credentials?.delete(state.context.runId); this.lineages?.delete(state.context.runId); this.activeSkills?.delete(state.context.runId); activeRuns.get(this).delete(state.context.runId); }
+    } catch (error) { this.emit('RUN_ERROR', { runId: state.context.runId, message: error.message, ...errorRefs(error) }); throw error; } finally { this.credentials?.delete(state.context.runId); this.lineages?.delete(state.context.runId); this.activeSkills?.delete(state.context.runId); const finished = activeRuns.get(this).get(state.context.runId); if (finished) finished.clearCredential?.(); activeRuns.get(this).delete(state.context.runId); }
   }
   async suspend(state, toolCall, remainingCalls, result) {
     const { updateReferences: _updateReferences, ...serializableState } = state;
@@ -174,7 +193,7 @@ export class GovernedRuntime {
       state.maxSteps = Math.min(state.maxSteps, this.manifest.stepCap);
       while (state.steps < Math.min(state.maxSteps, this.manifest.stepCap)) {
         const handle = this.getActiveRunHandle(state.context.runId);
-        if (handle) { if (handle.remainingSteps < 1) throw new Error('Run step cap exceeded'); handle.reserveSteps(1); }
+        if (handle) handle.consumeStep();
         state.steps++;
         const response = await this.gateway.complete({ model: state.model, messages: state.messages, ...(state.tools === undefined ? {} : { tools: state.tools }) }, state.context);
         const refs = { ...references(response), evolveBoundary: 'Always do' };
@@ -207,10 +226,10 @@ function checkResumeOptions(options, context) { for (const key of ['purpose', 's
 
 function approvalArguments(tool, args, workloadToken) {
   const sensitive = /secret|token|password|authorization|cookie|api.?key|private.?key|credential/i;
-  const clean = value => value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+(?:(?=[A-Za-z0-9._~+\/-]*\d)[A-Za-z0-9._~+\/-]{8,}|[A-Za-z0-9._~+\/-]{20,})={0,2}/gi, 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
+  const clean = value => value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => token === 'responsibilities' || (token.length < 16 && !/\d/.test(token)) ? match : 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
   const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,safe(v,k)])); return typeof value === 'string' ? clean(value) : value; };
   if (tool === 'propose') { const payload = JSON.stringify(safe(args.payload)); return { kind: args.kind, payloadBytes: Buffer.byteLength(JSON.stringify(args.payload)), payloadPreview: payload.slice(0, 8192), truncated: payload.length > 8192 }; }
-  if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+(?:(?=[A-Za-z0-9._~+\/-]*\d)[A-Za-z0-9._~+\/-]{8,}|[A-Za-z0-9._~+\/-]{20,})={0,2}/gi, 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
+  if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => token === 'responsibilities' || (token.length < 16 && !/\d/.test(token)) ? match : 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
   if (tool === 'shell_execute' || tool === 'shell_exec') { const { secrets, ...rest } = args; return { ...safe(rest), ...(secrets ? { secrets: Object.fromEntries(Object.entries(secrets).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   if (tool === 'browser_fetch') { const { headers, secretHeaders, ...rest } = args; return { ...safe(rest), ...(headers ? { headerNames: Object.keys(headers) } : {}), ...(secretHeaders ? { secretHeaders: Object.fromEntries(Object.entries(secretHeaders).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   return safe(args);

@@ -9,7 +9,7 @@ export type { SuspendToken } from './dispatcher.js';
 export interface Checkpoint { pending: SuspendToken; state: RuntimeState; toolCall: ToolCall; remainingCalls: ToolCall[]; checkpointId?: string }
 export type RunResult = ({ status: 'finished'; message: ModelMessage } | { status: 'suspended'; checkpoint: Checkpoint } | { status: 'suspended'; checkpointId?: string; approvalId?: string; expiresAt?: string }) & GovernanceReferences;
 export interface ChannelAdapter { handle(input: { messages: ModelMessage[]; model: string; tools?: unknown[]; sessionId?: string; runId?: string }): Promise<RunResult> }
-export interface RunHandle extends DelegationParent { readonly workloadToken?: string; reserveSteps(count: number): void; releaseSteps(count: number): void }
+export interface RunHandle extends DelegationParent { readonly workloadToken?: string; reserveSteps(count: number): void; releaseSteps(count: number): void; consumeStep(): void }
 export declare class GovernedRuntime {
   constructor(config: { manifest: AgentManifest; gateway: KognitaGatewayClient; dispatcher: GovernedToolDispatcher; events?: EventStream; checkpointStore?: CheckpointStore; skillRegistry?: import('./skills.js').SkillRegistry; approvalAdapter?: import('./approvals.js').ApprovalAdapter; hooks?: { onEvent?: (event: import('./agui.js').AGUIEvent) => void } });
   manifest: AgentManifest; gateway: KognitaGatewayClient; dispatcher: GovernedToolDispatcher; events: EventStream;

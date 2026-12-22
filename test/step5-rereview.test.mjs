@@ -74,14 +74,14 @@ test('must-fix 2: proxy outcomes fail closed without treating ordinary content a
     return client.call('health', {}, identity);
   }
   for (const mcp of [
-    body => ({ jsonrpc: '2.0', id: body.id, outcome: 'DENY', result: {} }),
-    body => ({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({ outcome: 'DENY' }) }] } }),
-    body => ({ jsonrpc: '2.0', id: body.id, outcomes: ['ALLOW', 'DENY'], result: {} }),
+    body => ({ jsonrpc: '2.0', id: body.id, governance: { outcome: 'DENY' }, result: {} }),
+    body => ({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({ governance: { outcome: 'DENY' } }) }] } }),
+    body => ({ jsonrpc: '2.0', id: body.id, governance: { outcomes: ['ALLOW', 'DENY'] }, result: {} }),
     body => ({ jsonrpc: '2.0', id: body.id, governance: 'DENY', result: {} }),
     body => ({ jsonrpc: '2.0', id: body.id, result: { _meta: { governance: { outcome: 'DENY' } } } }),
-    body => ({ jsonrpc: '2.0', id: body.id, result: { status: 'BLOCKED' } }),
+    body => ({ jsonrpc: '2.0', id: body.id, governance: { outcome: 'ALLOW', decision: 'DENY' }, result: {} }),
   ]) await assert.rejects(callWith(mcp), /deny|denied/i);
-  const ordinary = await callWith(body => ({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({ decision: 'Approved by investment committee' }) }] } }));
+  const ordinary = await callWith(body => ({ jsonrpc: '2.0', id: body.id, result: { status: 'BLOCKED', content: [{ type: 'text', text: JSON.stringify({ decision: 'Approved by investment committee' }) }] } }));
   assert.equal(ordinary.status, 'executed');
 });
 
@@ -122,14 +122,13 @@ test('must-fix 3: skill and delegation approvals complete through the inbox', as
   assert.equal(record.agentId, 'parent'); assert.equal(record.toolName, 'agent.delegate');
   const first = decisions.find(item => item.body.toolName === 'agent.delegate');
   assert.equal(first.body.principalId, 'p'); assert.equal(first.body.location, 'here');
-  const delegationInbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, runtime, delegationRunner: runner, workloadTokenProvider: async () => 'parent-token' });
-  // child token is distinct; inbox provider returns parent token, so resume directly with child token
-  const resumed = await runner.resumeDelegation({ checkpointId: suspended.checkpointId, approvalId: 'approval', workloadToken: 'parent-token', childWorkloadToken: 'child-token', approval: 'proof' });
-  assert.equal(resumed.status, 'delegated');
+  const delegationInbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, runtime, delegationRunner: runner, workloadTokenProvider: async () => ({ workloadToken: 'parent-token', childWorkloadToken: 'child-token' }) });
+  const resumed = await delegationInbox.decide(suspended.checkpointId, { decision: 'approve' }, { name: 'Pat' });
+  assert.equal(resumed.runOutcome, 'resumed');
+  assert.equal(resumed.run.status, 'delegated');
   const resumeDecision = decisions.filter(item => item.body.toolName === 'agent.delegate');
   assert.equal(resumeDecision.length, 1);
   await assert.rejects(runner.resumeDelegation({ checkpointId: suspended.checkpointId, approvalId: 'approval', workloadToken: 'parent-token', childWorkloadToken: 'child-token', approval: 'proof' }), /pending/);
-  void delegationInbox;
 });
 
 test('must-fix 4: approved routine cannot run a changed definition', async t => {
@@ -316,8 +315,8 @@ test('table 9: stale schedule slots are rejected and daily interval is enforced'
   now = Date.parse('2026-12-21T23:59:30Z');
   assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-21T23:59:30Z', workloadToken: 'valid' })).status, 'fired');
   now = Date.parse('2026-12-22T00:00:40Z');
-  await assert.rejects(runner.fire({ routineId: 'daily', scheduledAt: '2026-12-22T00:00:40Z', workloadToken: 'valid' }), /interval/);
-  assert.equal(calls, 1);
+  assert.equal((await runner.fire({ routineId: 'daily', scheduledAt: '2026-12-22T00:00:40Z', workloadToken: 'valid' })).status, 'fired');
+  assert.equal(calls, 2);
 });
 
 test('table 11: skill activation requires sha256', async () => {

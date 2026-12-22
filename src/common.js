@@ -22,7 +22,7 @@ export function contextHeaders(context = {}) {
     }
   }
   for (const key of ['lineage', 'scopes', 'entitlements', 'permissions']) if (context[key] !== undefined) headers[`X-Kognita-${key[0].toUpperCase()}${key.slice(1)}`] = JSON.stringify(context[key]);
-  if (context.skill !== undefined) headers['X-Kognita-Skill'] = JSON.stringify({ name: context.skill.name, version: context.skill.version, sha256: context.skill.sha256, decisionId: context.skill.decisionId, evidenceId: context.skill.evidenceId, citations: context.skill.citations });
+  if (context.skill !== undefined) headers['X-Kognita-Skill'] = JSON.stringify({ name: context.skill.name, version: context.skill.version, sha256: context.skill.sha256, decisionId: context.skill.decisionId, evidenceId: context.skill.evidenceId });
   if (context.lineage?.rootRunId) headers['X-Kognita-Root-Run-Id'] = context.lineage.rootRunId;
   return headers;
 }

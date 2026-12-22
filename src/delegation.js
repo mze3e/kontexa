@@ -11,7 +11,7 @@ export class DelegationRunner {
   async delegate({ parentHandle, parent: suppliedParent, child, workloadToken, tokenExpiresAt, childWorkloadToken, childTokenExpiresAt }) {
     const handle = parentHandle ?? suppliedParent;
     if (!handle || !this.ownerRuntime(handle)) throw new Error('Active parent handle required');
-    const { reserveSteps, releaseSteps, workloadToken: parentCredential, ...snapshot } = handle;
+    const { reserveSteps, releaseSteps, consumeStep, clearCredential, workloadToken: parentCredential, ...snapshot } = handle;
     const parent = freeze(structuredClone(snapshot)); child = freeze(structuredClone(child));
     if (workloadToken !== parentCredential) throw new Error('Parent workload token mismatch');
     for (const key of ['runId','sessionId','agentId','purpose','subject','profileHash','decisionId','evidenceId']) required(parent?.[key], `parent ${key}`);
@@ -25,7 +25,12 @@ export class DelegationRunner {
     const depth = parent.delegationDepth ?? 0; if (!Number.isSafeInteger(depth) || depth < 0 || (parent.lineage && depth !== parent.lineage.delegationDepth) || depth + 1 > this.maxDelegationDepth) throw new Error('Delegation depth exceeded');
     if (!Number.isSafeInteger(child.maxSteps) || child.maxSteps < 1 || child.maxSteps > this.hardStepCeiling || child.maxSteps > this.runtime.manifest.stepCap || child.maxSteps > parent.remainingSteps) throw new Error('Child step cap exceeded');
     if (typeof child.model !== 'string' || !child.model || !Array.isArray(child.messages)) throw new TypeError('Messages and model are required');
-    if (child.skill) { if (!this.runtime.skillRegistry) throw new Error('Skill registry required'); this.runtime.skillRegistry.resolve(child.skill.name, child.skill.version, child.skill.sha256); }
+    if (child.skill) {
+      if (!this.runtime.skillRegistry) throw new Error('Skill registry required');
+      const skill = this.runtime.skillRegistry.resolve(child.skill.name, child.skill.version, child.skill.sha256);
+      subset(skill.declaredTools, child.allowedTools, 'tools');
+      if (skill.declaredPermissions.purpose !== child.purpose) throw new Error('Skill purpose mismatch');
+    }
     const credential = childWorkloadToken;
     if (!childWorkloadToken || childWorkloadToken === workloadToken) throw new Error('Distinct child workload token required');
     token({ workloadToken, tokenExpiresAt }); token({ workloadToken: credential, tokenExpiresAt: childTokenExpiresAt });
@@ -67,6 +72,7 @@ export class DelegationRunner {
     const restricted = this.restrictedDispatcher(child);
     const context = { runId: parent.runId, sessionId: parent.sessionId, agentId: parent.agentId, purpose: parent.purpose, subject: parent.subject, workloadToken };
     const verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: record.argumentsHash }, context);
+    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true || typeof verified.approver !== 'string' || !verified.approver.trim() || String(verified.approvalId) !== String(record.approvalId) || verified.argumentsHash !== record.argumentsHash) throw new Error('Kognita did not verify the approval');
     const refs = { decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, approvalId: record.approvalId, outcome: 'ALLOW' };
     await this.checkpointStore.claimResuming(checkpointId);
@@ -77,11 +83,14 @@ export class DelegationRunner {
     const source = this.runtime;
     const restricted = new GovernedToolDispatcher({ proxyUrl: source.dispatcher.url, timeoutMs: source.dispatcher.timeoutMs });
     for (const name of child.allowedTools) {
-      let entry = source.dispatcher.handlers.get(name);
+      const original = source.dispatcher.handlers.get(name);
+      let entry = original;
       if (!entry) throw new Error('Child tool is not registered');
       if (entry.bindingType !== 'remote' && entry.profileHash !== child.profileHash && entry.rebind) entry = entry.rebind(child.sandboxProfile);
       if (!entry || (entry.bindingType !== 'remote' && entry.profileHash !== child.profileHash)) throw new Error('Child tool sandbox profile mismatch');
-      restricted.register(name, entry.handler, entry.profileHash, entry.validate, entry.normalize, { ...(entry.bindingType ? { bindingType: entry.bindingType } : {}), ...(entry.rebind ? { rebind: entry.rebind } : {}), ...(entry.requiredPermissions ? { requiredPermissions: entry.requiredPermissions } : {}), ...(entry.requiredScopes ? { requiredScopes: entry.requiredScopes } : {}) });
+      const requiredPermissions = original.requiredPermissions ?? entry.requiredPermissions;
+      const requiredScopes = original.requiredScopes ?? entry.requiredScopes;
+      restricted.register(name, entry.handler, entry.profileHash, entry.validate, entry.normalize, { ...(entry.bindingType ? { bindingType: entry.bindingType } : {}), ...(entry.rebind ? { rebind: entry.rebind } : {}), ...(requiredPermissions ? { requiredPermissions } : {}), ...(requiredScopes ? { requiredScopes } : {}) });
     }
     return restricted;
   }
@@ -97,23 +106,35 @@ export class DelegationRunner {
     const record = await this.checkpointStore.get(checkpointId);
     if (record?.resumePayload?.kind === 'skill' || record?.toolName === 'skill.activate') {
       const continuation = record.resumePayload?.continuation; const context = record.resumePayload?.context;
-      if (!context?.lineage || context.lineage.parentAgentId !== this.runtime.manifest.agentId || !continuation?.sandboxProfile || !Array.isArray(continuation.allowedTools)) throw new Error('Invalid child checkpoint');
+      if (!context?.lineage || !this.#ownsLineage(context.lineage) || !continuation?.sandboxProfile || !Array.isArray(continuation.allowedTools)) throw new Error('Invalid child checkpoint');
       if (!approvalId || String(approvalId) !== String(record.approvalId)) throw new Error('Approval ID mismatch');
       validateProfile(continuation.sandboxProfile, continuation.profileHash);
-      return this.childRuntime({ agentId: record.agentId, maxSteps: continuation.maxSteps ?? this.runtime.manifest.stepCap, allowedTools: continuation.allowedTools, sandboxProfile: continuation.sandboxProfile, profileHash: continuation.profileHash }).resumeSkill(checkpointId, approval, { workloadToken: childWorkloadToken });
+      const runtime = this.childRuntime({ agentId: record.agentId, maxSteps: continuation.maxSteps ?? this.runtime.manifest.stepCap, allowedTools: continuation.allowedTools, sandboxProfile: continuation.sandboxProfile, profileHash: continuation.profileHash });
+      try { return await runtime.resumeSkill(checkpointId, approval, { workloadToken: childWorkloadToken }); }
+      finally { this.#releaseRuntime(runtime); }
     }
     const state = record?.resumePayload?.state;
-    if (!state?.context?.lineage || state.context.lineage.parentAgentId !== this.runtime.manifest.agentId || !state.sandboxProfile || !Array.isArray(state.allowedTools) || record.agentId !== state.context.agentId || state.context.useCase !== this.runtime.manifest.useCase || !Number.isSafeInteger(state.maxSteps) || state.maxSteps < 1 || state.maxSteps > this.runtime.manifest.stepCap || state.maxSteps > this.hardStepCeiling) throw new Error('Invalid child checkpoint');
+    if (!state?.context?.lineage || !this.#ownsLineage(state.context.lineage) || !state.sandboxProfile || !Array.isArray(state.allowedTools) || record.agentId !== state.context.agentId || state.context.useCase !== this.runtime.manifest.useCase || !Number.isSafeInteger(state.maxSteps) || state.maxSteps < 1 || state.maxSteps > this.runtime.manifest.stepCap || state.maxSteps > this.hardStepCeiling) throw new Error('Invalid child checkpoint');
     if (!approvalId || String(approvalId) !== String(record.approvalId)) throw new Error('Approval ID mismatch');
     validateProfile(state.sandboxProfile, state.context.profileHash);
     const child = { agentId: record.agentId, maxSteps: state.maxSteps, allowedTools: state.allowedTools, sandboxProfile: state.sandboxProfile, profileHash: state.context.profileHash };
-    return this.childRuntime(child).resumeFromCheckpoint(checkpointId, approval, { workloadToken: childWorkloadToken });
+    const runtime = this.childRuntime(child);
+    try { return await runtime.resumeFromCheckpoint(checkpointId, approval, { workloadToken: childWorkloadToken }); }
+    finally { this.#releaseRuntime(runtime); }
+  }
+  #ownsLineage(lineage) {
+    return lineage?.parentAgentId === this.runtime.manifest.agentId || typeof lineage?.rootRunId === 'string';
+  }
+  #releaseRuntime(runtime) {
+    this.runtimes = this.runtimes.filter(item => item !== runtime);
   }
   async execute(parent, child, lineage, runId, refs, credential, parentCredential, restricted) {
     const runtime = this.childRuntime(child, restricted);
-    const result = await runtime.run({ messages: child.messages, model: child.model, tools: child.tools, skill: child.skill, runId, sessionId: randomUUID(), workloadToken: credential, lineage, rootRunId: lineage.rootRunId, delegationDepth: lineage.delegationDepth, purpose: parent.purpose, subject: parent.subject, principalId: parent.principalId, location: parent.location, allowedTools: child.allowedTools, scopes: child.scopes, entitlements: child.entitlements, permissions: child.permissions, maxSteps: child.maxSteps, profileHash: child.profileHash, sandboxProfile: child.sandboxProfile, decisionId: refs.decisionId, evidenceId: refs.evidenceId });
-    const output = result.status === 'suspended' ? { status: 'suspended', checkpointId: result.checkpoint?.checkpointId ?? result.checkpointId, approvalId: result.checkpoint?.pending?.approvalId ?? result.approvalId, decisionId: result.decisionId, evidenceId: result.evidenceId, expiresAt: result.checkpoint?.pending?.expiresAt ?? result.expiresAt, runId, lineage, result } : { status: 'delegated', runId, lineage, ...refs, result };
-    return scrub(scrub(output, credential), parentCredential);
+    try {
+      const result = await runtime.run({ messages: child.messages, model: child.model, tools: child.tools, skill: child.skill, runId, sessionId: randomUUID(), workloadToken: credential, lineage, rootRunId: lineage.rootRunId, delegationDepth: lineage.delegationDepth, purpose: parent.purpose, subject: parent.subject, principalId: parent.principalId, location: parent.location, allowedTools: child.allowedTools, scopes: child.scopes, entitlements: child.entitlements, permissions: child.permissions, maxSteps: child.maxSteps, profileHash: child.profileHash, sandboxProfile: child.sandboxProfile, decisionId: refs.decisionId, evidenceId: refs.evidenceId });
+      const output = result.status === 'suspended' ? { status: 'suspended', checkpointId: result.checkpoint?.checkpointId ?? result.checkpointId, approvalId: result.checkpoint?.pending?.approvalId ?? result.approvalId, decisionId: result.decisionId, evidenceId: result.evidenceId, expiresAt: result.checkpoint?.pending?.expiresAt ?? result.expiresAt, runId, lineage, result } : { status: 'delegated', runId, lineage, ...refs, result };
+      return scrub(scrub(output, credential), parentCredential);
+    } finally { this.#releaseRuntime(runtime); }
   }
 }
 

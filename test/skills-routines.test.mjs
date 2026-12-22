@@ -24,8 +24,8 @@ test('skills, routine triggers and delegation pass through decisions and attenua
     assert.equal((await skills.activate({ name:'reader', version:'1.0.0', sha256: skill.sha256, context, allowedTools:['read'], dispatcher })).status,'activated');
     await assert.rejects(skills.activate({ name:'reader', version:'1.0.0', sha256: skill.sha256, context, allowedTools:[], dispatcher }));
     await assert.rejects(skills.activate({ name:'reader', version:'1.0.0', sha256: skill.sha256, context:{ ...context, purpose:'other' }, allowedTools:['read'], dispatcher }));
-    const registry = new RoutineRegistry(); registry.register({ routineId:'job', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, trigger:{ type:'event', eventName:'event', schema:{ value:'string' } }, skill:{ name:'reader', version:'1.0.0', sha256:skill.sha256 } });
-    registry.register({ routineId:'timer', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, trigger:{ type:'schedule', intervalMs:1000 } });
+    const registry = new RoutineRegistry();     registry.register({ routineId:'job', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, model:'m', trigger:{ type:'event', eventName:'event', schema:{ value:'string' } }, skill:{ name:'reader', version:'1.0.0', sha256:skill.sha256 } });
+    registry.register({ routineId:'timer', purpose:'work', subject:'s', agentId:'a', profileHash:'p', maxSteps:2, model:'m', trigger:{ type:'schedule', intervalMs:1000 } });
     let runs = 0; const routineRuntime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:2 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher, skillRegistry:skills }); routineRuntime.run = async () => { runs++; return { ok:true }; }; const runner = new RoutineRunner({ registry, skills, dispatcher, runtime:routineRuntime });
     const firing = { routineId:'job', triggerId:'1', eventName:'event', payload:{ value:'yes' }, workloadToken:'credential-value' };
     assert.equal((await runner.fire(firing)).status,'fired'); assert.equal((await runner.fire(firing)).status,'fired'); assert.equal(runs,1);
@@ -59,7 +59,7 @@ test('file-backed routine claims survive a new runner', async () => {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const registry = new RoutineRegistry();
-    registry.register({ routineId: 'timer', purpose: 'work', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, trigger: { type: 'schedule', intervalMs: 1000 } });
+    registry.register({ routineId: 'timer', purpose: 'work', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 1000 } });
     const dispatcher = new GovernedToolDispatcher({ proxyUrl: `http://127.0.0.1:${server.address().port}` });
     let runs = 0;
     const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:1 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher }); runtime.run = async () => { runs++; }; const config = { registry, dispatcher, dedupFilePath: join(dir, 'claims.json'), runtime };

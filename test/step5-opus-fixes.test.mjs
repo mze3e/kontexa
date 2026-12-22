@@ -33,6 +33,7 @@ test('skill instructions accept newlines and retain integrity checks', () => {
 
 test('bearer prose is preserved while credential-shaped values are scrubbed', () => {
   assert.equal(scrub('bearer bonds'), 'bearer bonds');
+  assert.equal(scrub('Bearer abcdefghijklmnop'), 'Bearer [redacted]');
   assert.equal(scrub('Bearer abcdefghijklmno1'), 'Bearer [redacted]');
   assert.equal(scrub('bearer responsibilities'), 'bearer responsibilities');
 });
@@ -158,7 +159,7 @@ test('Batch B: skill approval resumes only after bound verification and carries 
     const input = { name: 'sample', version: '1.0.0', sha256: computeSkillHash(manifest), context: { ...identity, scopes: [], entitlements: [] }, allowedTools: [], dispatcher, checkpointStore };
     const pending = await registry.activate(input); assert.equal(pending.status, 'suspended'); assert.equal(pending.approvalId, 'approval'); assert.equal(pending.expiresAt, '2099-01-01T00:00:00Z');
     await assert.rejects(registry.resumeActivation(pending.checkpointId, { checkpointStore, workloadToken: identity.workloadToken, approvalAdapter: { verify: async request => ({ ...request, approved: false }) } }));
-    const activated = await registry.resumeActivation(pending.checkpointId, { checkpointStore, workloadToken: identity.workloadToken, approvalAdapter: { verify: async request => ({ ...request, approved: true }) } });
+    const activated = await registry.resumeActivation(pending.checkpointId, { checkpointStore, workloadToken: identity.workloadToken, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
     assert.equal(activated.skill.instructions, 'One\nTwo'); assert.equal(activated.evidenceId, refs.evidenceId);
   } finally { server.close(); await once(server, 'close'); }
 });
@@ -227,7 +228,7 @@ async function batchBFixture(t) {
   skill.sha256 = computeSkillHash(skill); skills.register(skill);
   const pin = { name: skill.name, version: skill.version, sha256: skill.sha256 };
   const path = join(dir, 'checkpoints.json'); const store = new FileCheckpointStore(path);
-  const adapter = { verify: async request => ({ ...request, approved: true }) };
+  const adapter = { verify: async request => ({ ...request, approved: true, approver: 'reviewer' }) };
   const events = []; const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher, skillRegistry: skills, checkpointStore: store, approvalAdapter: adapter, hooks: { onEvent: event => events.push(event) } });
   const registry = new RoutineRegistry(); registry.register({ routineId: 'daily', purpose: 'research', useCase: 'research', subject: 'subject', agentId: 'a', profileHash: 'profile', maxSteps: 3, model: 'model', scopes: ['read'], entitlements: ['one'], skill: pin, trigger: { type: 'schedule', intervalMs: 86400000 } });
   const runner = new RoutineRunner({ registry, skills, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter, now: () => Date.parse('2026-12-22T09:00:02Z') });
@@ -268,7 +269,7 @@ test('runtime tool suspension retains pinned skill and activation evidence throu
   assert.equal(pending.status, 'suspended'); assert.ok(pending.checkpointId); assert.equal(pending.approvalId, 'approval');
   const record = await new FileCheckpointStore(f.path).get(pending.checkpointId);
   const expected = { ...f.pin, instructions: f.skill.instructions, decisionId: refs.decisionId, evidenceId: refs.evidenceId, citations: refs.citations };
-  const pin = { ...f.pin, decisionId: refs.decisionId, evidenceId: refs.evidenceId, citations: refs.citations };
+  const pin = { ...f.pin, decisionId: refs.decisionId, evidenceId: refs.evidenceId };
   assert.deepEqual(record.resumePayload.state.context.skill, expected);
   const before = f.events.length;
   const result = await f.runtime.resumeFromCheckpoint(pending.checkpointId, 'proof', { workloadToken: 'valid' });
