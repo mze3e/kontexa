@@ -168,13 +168,20 @@ export class GovernedRuntime {
     if (record.agentId !== this.manifest.agentId || record.resumePayload?.state?.context?.useCase !== this.manifest.useCase || record.resumePayload?.checkpointId !== checkpointId) throw new Error('Checkpoint does not match agent or use case');
     if (record.profileHash !== this.dispatcher.handlers.get(record.toolName)?.profileHash) throw new Error('Checkpoint environment profile mismatch');
     checkResumeOptions(options, record.resumePayload.state.context);
+    const runId = record.resumePayload.state.context.runId; const reserved = reservedRuns.get(this);
+    // Hold the run ID before the first await, so an overlapping approval cannot start this run from an old state
+    // or end the MCP session of the run that continues.
+    if (activeRuns.get(this).has(runId) || reserved.has(runId)) throw new Error('Run already active');
+    reserved.add(runId);
+    try { return await this.#resumeApproved(record, approvalTokenOrVerification, options); } finally { reserved.delete(runId); }
+  }
+  async #resumeApproved(record, approvalTokenOrVerification, options) {
+    const checkpointId = record.checkpointId; const runId = record.resumePayload.state.context.runId;
     const context = { ...record.resumePayload.state.context, ...(options.workloadToken ? { workloadToken: options.workloadToken } : {}) };
     const verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval: approvalTokenOrVerification, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: argumentsHash(record.toolArgs) }, context);
     if (verified.decisionId !== record.decisionId || verified.evidenceId !== record.evidenceId || String(verified.approvalId) !== String(record.approvalId) || verified.runId !== record.runId || verified.agentId !== record.agentId || verified.toolName !== record.toolName || verified.argumentsHash !== argumentsHash(record.toolArgs)) throw new Error('Kognita did not verify the approval');
     if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.dispatcher.releaseRun?.(record.runId); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
-    const runId = record.resumePayload.state.context.runId;
-    if (activeRuns.get(this).has(runId) || reservedRuns.get(this).has(runId)) throw new Error('Run already active');
     // If Kognita or its proxy asks for a further approval instead of running the tool, that approval replaces this one.
     let claimed = false; let started = false;
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });

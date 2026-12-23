@@ -674,3 +674,61 @@ test('a child skill that fails after its approval closed returns the steps it di
   await assert.rejects(runner.resumeChild({ checkpointId: child.checkpointId, childWorkloadToken: 'child-token', approvalId: 'skill-ap', approval: 'proof' }), /gateway/);
   assert.equal((await store.get(child.checkpointId)).status, 'resumed'); assert.equal(handle.remainingSteps, 4);
 });
+
+// Findings from the cumulative review of b4b1a63.
+test('overlapping approvals of a child cannot charge its nested delegation to a second handle', async t => {
+  let childCalls = 0; let nestedCalls = 0; let decided = 0; let runner;
+  const url = await kognita(t, { chat: (_body, agent) => agent === 'grandchild' ? (++nestedCalls < 3 ? callTool('pay', '{bad') : done) : ++childCalls === 1 ? callTool('hire') : childCalls < 4 ? callTool('pay', '{bad') : done, decide: body => body.toolName === 'hire' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'hire-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url, { stepCap: 4 }); runner = new DelegationRunner({ dispatcher, runtime });
+  dispatcher.register('hire', async (_args, context) => { const nested = await runner.delegate({ parentHandle: runner.getActiveRunHandle(context.runId), child: childOf({ agentId: 'grandchild' }), workloadToken: 'child-token', childWorkloadToken: 'grandchild-token' }); return nested.status; }, profile.profileHash);
+  // The first request's tool decision is slow, so without the hold both requests have a live handle when the tool runs.
+  const dispatch = GovernedToolDispatcher.prototype.dispatch; t.after(() => { GovernedToolDispatcher.prototype.dispatch = dispatch; });
+  GovernedToolDispatcher.prototype.dispatch = async function (input) { if (input.toolName === 'hire' && input.approval && ++decided === 1) await new Promise(resolve => setTimeout(resolve, 60)); return dispatch.call(this, input); };
+  const wide = { allowedTools: ['pay', 'hire'] };
+  const parent = runtime.registerRun({ context: { ...authority, ...wide, runId: 'wide-run', sessionId: 's', agentId: 'parent', decisionId: 'd', evidenceId: 'e', workloadToken: 'parent-token' }, allowedTools: wide.allowedTools, sandboxProfile: profile, maxSteps: 4, steps: 0 });
+  const child = await runner.delegate({ parentHandle: parent, child: childOf({ ...wide, maxSteps: 4 }), ...tokens });
+  const approve = () => runner.resumeChild({ checkpointId: child.checkpointId, childWorkloadToken: 'child-token', approvalId: 'hire-ap', approval: 'proof' }).then(result => result.status, error => error.message);
+  const outcomes = await Promise.all([approve(), approve()]);
+  assert.ok(outcomes.includes('Run already active'), outcomes.join(', '));
+  assert.ok(childCalls + nestedCalls <= 4, `${childCalls + nestedCalls} model calls against a cap of 4`);
+  assert.equal(parent.remainingSteps, 0);
+});
+
+for (const delegated of [true, false]) test(`an overlapping approval of a ${delegated ? 'delegated child' : 'run'} is refused and keeps the MCP session of the run that continues`, async t => {
+  const seen = []; let calls = 0; let running; let finish; const started = new Promise(resolve => { running = resolve; }); const gate = new Promise(resolve => { finish = resolve; });
+  const url = await kognita(t, { mcp: (body, req, res, send) => { seen.push(req.headers['mcp-session-id']); res.setHeader('Mcp-Session-Id', 'session'); send({ jsonrpc: '2.0', id: body.id, result: {} }); }, chat: () => ++calls === 1 ? callTool('health') : calls === 2 ? callTool('whoami') : done, decide: body => body.toolName === 'health' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'health-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher } = system(url); const client = kognos(url, dispatcher); const runner = new DelegationRunner({ dispatcher, runtime });
+  let verified = 0; runtime.approvalAdapter = { ...adapter, verify: async request => { if (++verified === 1) { running(); await gate; } return adapter.verify(request); } };
+  const allowedTools = ['health', 'whoami'];
+  let approve; let runId;
+  if (delegated) {
+    const parent = runtime.registerRun({ context: { ...authority, runId: 'parent-run', sessionId: 's', agentId: 'parent', decisionId: 'd', evidenceId: 'e', workloadToken: 'parent-token' }, allowedTools, sandboxProfile: profile, maxSteps: 6, steps: 0 });
+    const child = await runner.delegate({ parentHandle: parent, child: childOf({ allowedTools }), ...tokens }); runId = child.runId;
+    approve = () => runner.resumeChild({ checkpointId: child.checkpointId, childWorkloadToken: 'child-token', approvalId: 'health-ap', approval: 'proof' });
+  } else {
+    const run = await runtime.run({ messages: [], model: 'm', workloadToken: 'parent-token', purpose: 'research' }); runId = run.checkpoint.state.context.runId;
+    approve = () => runtime.resumeFromCheckpoint(run.checkpoint.checkpointId, 'proof', { workloadToken: 'parent-token' });
+  }
+  client.sessions.set(JSON.stringify([runId, delegated ? 'child' : 'parent', null]), 'session');
+  const first = approve(); await started; await assert.rejects(approve(), /Run already active/);
+  assert.equal(verified, 1, 'refused before Kognita is asked'); assert.equal(client.sessions.size, 1);
+  finish(); assert.equal((await first).status, 'finished'); assert.deepEqual(seen, ['session', 'session']);
+});
+
+for (const delegated of [true, false]) test(`a ${delegated ? 'delegated child' : 'run'} can be approved again after its first approval failed`, async t => {
+  const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); let approve;
+  if (delegated) { const child = await runner.delegate({ parentHandle: liveParent(runtime), child: childOf(), ...tokens }); approve = () => runner.resumeChild({ checkpointId: child.checkpointId, childWorkloadToken: 'child-token', approvalId: 'pay-ap', approval: 'proof' }); }
+  else { const run = await runtime.run(parentRun); approve = () => runtime.resumeFromCheckpoint(run.checkpoint.checkpointId, 'proof', { workloadToken: 'parent-token' }); }
+  runtime.approvalAdapter = { ...adapter, verify: async () => { throw new Error('Kognita unavailable'); } }; await assert.rejects(approve(), /Kognita unavailable/);
+  runtime.approvalAdapter = adapter; assert.equal((await approve()).status, 'finished');
+});
+
+test('a child approval claimed by another process does not refund the steps that process is using', async t => {
+  const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const child = await runner.delegate({ parentHandle: handle, child: childOf(), ...tokens });
+  runtime.approvalAdapter = { ...adapter, verify: async request => { await store.claimResuming(child.checkpointId); await store.markResumed(child.checkpointId, {}); return adapter.verify(request); } };
+  await assert.rejects(runner.resumeChild({ checkpointId: child.checkpointId, childWorkloadToken: 'child-token', approvalId: 'pay-ap', approval: 'proof' }), /Checkpoint state conflict/);
+  assert.equal(handle.remainingSteps, 3);
+});
