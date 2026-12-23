@@ -732,3 +732,54 @@ test('a child approval claimed by another process does not refund the steps that
   await assert.rejects(runner.resumeChild({ checkpointId: child.checkpointId, childWorkloadToken: 'child-token', approvalId: 'pay-ap', approval: 'proof' }), /Checkpoint state conflict/);
   assert.equal(handle.remainingSteps, 3);
 });
+
+// Findings from the cumulative review of 635bc9a.
+for (const outcome of ['fails', 'finishes']) test(`a child that ${outcome} while its parent waits on another approval settles against the parent's saved budget`, async t => {
+  const calls = { parent: 0, child: 0 }; let outage = outcome === 'fails'; let decisionDown = true; let deciding; let release; const inDecision = new Promise(resolve => { deciding = resolve; }); const gate = new Promise(resolve => { release = resolve; }); let runner;
+  const url = await kognita(t, { chat: (_body, agent) => { calls[agent]++; return agent === 'child' ? (outage ? null : outcome === 'fails' ? callTool('pay', '{bad') : done) : calls.parent === 1 ? callTool('hire') : calls.parent === 2 ? callTool('pay') : callTool('pay', '{bad'); }, decide: body => body.toolName === 'agent.delegate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'hire-ap' } : body.toolName !== 'pay' ? { outcome: 'ALLOW' } : !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : decisionDown ? { citations: [] } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); runner = new DelegationRunner({ dispatcher, runtime });
+  dispatcher.register('hire', async (_args, context) => (await runner.delegate({ parentHandle: runner.getActiveRunHandle(context.runId), child: childOf(), ...tokens })).status, profile.profileHash);
+  // Hold the parent's approved call in Kognita's decision, before the approval is claimed.
+  const dispatch = GovernedToolDispatcher.prototype.dispatch; t.after(() => { GovernedToolDispatcher.prototype.dispatch = dispatch; });
+  GovernedToolDispatcher.prototype.dispatch = async function (input) { if (input.toolName === 'pay' && input.approval && decisionDown) { deciding(); await gate; } return dispatch.call(this, input); };
+  const run = await runtime.run({ ...parentRun, allowedTools: ['pay', 'hire'] }); const card = (await store.listPending()).find(item => item.kind === 'delegation');
+  const approvePay = () => runtime.resumeFromCheckpoint(run.checkpoint.checkpointId, 'proof', { workloadToken: 'parent-token' });
+  const approveHire = () => runner.resumeDelegation({ checkpointId: card.checkpointId, approvalId: 'hire-ap', approval: 'proof', ...tokens });
+  const first = approvePay(); await inDecision;
+  if (outcome === 'fails') await assert.rejects(approveHire(), /gateway/); else assert.equal((await approveHire()).status, 'delegated');
+  release(); await assert.rejects(first, /decision failed/);
+  outage = false; decisionDown = false; await approveHire().catch(() => {}); await assert.rejects(approvePay(), /step cap/);
+  // Two parent steps, one child step, and then every step that is left.
+  assert.deepEqual(calls, { parent: 5, child: 1 });
+});
+
+test('steps a child returns during its parent\'s approval are available once the approval is claimed', async t => {
+  let calls = 0; let runner; let card; let left;
+  const url = await kognita(t, { chat: (_body, agent) => agent === 'child' ? done : ++calls === 1 ? callTool('hire') : calls === 2 ? callTool('pay') : done, decide: body => body.toolName === 'agent.delegate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'hire-ap' } : body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url, { pay: () => { left = runner.getActiveRunHandle('parent-run').remainingSteps; return 'paid'; } }); runner = new DelegationRunner({ dispatcher, runtime });
+  dispatcher.register('hire', async (_args, context) => (await runner.delegate({ parentHandle: runner.getActiveRunHandle(context.runId), child: childOf(), ...tokens })).status, profile.profileHash);
+  const dispatch = GovernedToolDispatcher.prototype.dispatch; t.after(() => { GovernedToolDispatcher.prototype.dispatch = dispatch; });
+  GovernedToolDispatcher.prototype.dispatch = async function (input) { if (input.toolName === 'pay' && input.approval) await runner.resumeDelegation({ checkpointId: card.checkpointId, approvalId: 'hire-ap', approval: 'proof', ...tokens }); return dispatch.call(this, input); };
+  const run = await runtime.run({ ...parentRun, allowedTools: ['pay', 'hire'] }); card = (await store.listPending()).find(item => item.kind === 'delegation');
+  assert.equal((await runtime.resumeFromCheckpoint(run.checkpoint.checkpointId, 'proof', { workloadToken: 'parent-token' })).status, 'finished');
+  assert.equal(left, 3); // cap 6, two parent steps and one child step used
+});
+
+test('an event listener can approve a run that is still returning its suspension', async t => {
+  const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runtime } = system(url); runtime.approvalAdapter = { ...adapter, verify: async request => { await new Promise(resolve => setTimeout(resolve, 10)); return adapter.verify(request); } };
+  let approved; runtime.events.subscribe(event => { if (event.type === 'RUN_SUSPENDED') approved = runtime.resumeFromCheckpoint(event.checkpointId, 'proof', { workloadToken: 'parent-token' }); });
+  assert.equal((await runtime.run(parentRun)).status, 'suspended'); assert.equal((await approved).status, 'finished');
+});
+
+for (const saved of [true, false]) test(`a routine whose nested approval save failed is ${saved ? 'not retryable while the store cannot be read' : 'retryable when the store shows nothing was saved'}`, async t => {
+  const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runner, store } = routineSystem(url, { type: 'event', eventName: 'go', schema: {} }); const routines = runner();
+  const save = store.save.bind(store); const listPending = store.listPending.bind(store); let down = false;
+  store.save = async record => { if (saved) { await save(record); down = true; } throw new Error('disk error'); };
+  store.listPending = async (...args) => { if (down) throw new Error('disk error'); return listPending(...args); };
+  const fire = () => routines.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  const first = await fire(); assert.equal(first.status, 'failed'); assert.equal(first.retryable, !saved);
+  down = false; store.save = save; const second = await fire();
+  assert.equal(second.status, saved ? 'failed' : 'suspended'); assert.equal((await listPending()).length, 1);
+});
