@@ -7,13 +7,18 @@ function transition(items, id, status, resolution) {
   const item = items[id];
   if (!item || !((status === 'approved' && item.status === 'pending') || (status === 'resuming' && ['pending', 'approved'].includes(item.status)) || (status === 'resumed' && item.status === 'resuming') || (['denied', 'expired', 'cancelled'].includes(status) && ['pending', 'approved'].includes(item.status)))) throw new Error('Checkpoint state conflict');
   if (status === 'resuming' && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) throw new Error('Checkpoint expired');
-  item.status = status; if (status === 'resuming') item.claimedAt = new Date().toISOString(); if (['resumed', 'denied', 'expired', 'cancelled'].includes(status)) { delete item.toolArgs; delete item.resumePayload; delete item.child; delete item.parent; delete item.lineage; } item.updatedAt = new Date().toISOString(); item.resolution = copy(resolution);
+  item.status = status; if (status === 'resuming') item.claimedAt = new Date().toISOString(); if (['resumed', 'denied', 'expired', 'cancelled'].includes(status)) { if (item.resumePayload?.spentSteps) item.spentSteps = item.resumePayload.spentSteps; delete item.toolArgs; delete item.resumePayload; delete item.child; delete item.parent; delete item.lineage; } item.updatedAt = new Date().toISOString(); item.resolution = copy(resolution);
   return copy(item);
 }
 function notifyExpired(records, onExpire) {
   let failure;
   for (const record of records) try { onExpire?.(record); } catch (error) { failure ??= error; }
   if (failure) throw failure;
+}
+// A failed attempt can use steps after a record was read, and a closed record keeps only their count.
+export function withSpentSteps(record, current) {
+  const spentSteps = current?.resumePayload?.spentSteps ?? current?.spentSteps;
+  return spentSteps && record?.resumePayload ? { ...record, resumePayload: { ...record.resumePayload, spentSteps } } : record;
 }
 // Closes a claimed approval at most once. A successor approval is saved in the same store write that
 // closes the claim, so a failed save keeps the claim open and a crash never leaves both approvals live.

@@ -854,3 +854,77 @@ for (const kind of ['run', 'delegated child', 'skill']) test(`an event listener 
   const overlap = await Promise.race([approve(events[1]).then(result => result.status, error => error.message), new Promise(resolve => setTimeout(() => resolve('not refused'), 100))]);
   release(); assert.equal(overlap, 'Run already active'); assert.equal((await approvals[1]).status, 'finished'); assert.equal(paid, 2);
 });
+
+// Findings from the cumulative review of 27485cd.
+// A process that stops leaves its claim timer behind; it must not keep the test process alive.
+const stoppable = t => { const real = globalThis.setInterval; globalThis.setInterval = (...args) => real(...args).unref(); t.after(() => { globalThis.setInterval = real; }); };
+const age = routines => routines.dedupStore.locked(store => { for (const item of Object.values(store.items)) if (item.claimedAt) item.claimedAt = new Date(0).toISOString(); }, true);
+for (const trigger of ['ALLOW', 'HUMAN_APPROVAL']) for (const fault of ['crash', 'claim write']) for (const used of [false, true]) test(`a trigger does not start again when its next approval was saved but not recorded (trigger ${trigger}, ${fault}, ${used ? 'used' : 'open'})`, async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'unrecorded-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json');
+  let paid = 0; let asked = 0; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.approval ? { outcome: 'ALLOW' } : body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } : { outcome: trigger, approvalId: 'trigger-ap' } });
+  const base = new InMemoryCheckpointStore(); const start = store => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store, pay: () => { paid++; return 'paid'; } });
+  // The first process saves the payment approval. Then it stops, or it can no longer write its claim.
+  let stopped; const saved = new Promise(resolve => { stopped = resolve; }); let routines; const fail = () => { stopped(); if (fault === 'crash') return new Promise(() => {}); routines.dedupStore.locked = async () => { throw new Error('disk full'); }; };
+  const store = Object.create(base); store.save = async record => { await base.save(record); if (record.toolName === 'pay') await fail(); return record; }; store.handoff = async (id, resolution, record) => { await base.handoff(id, resolution, record); await fail(); return record; };
+  const fire = runner => runner.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  routines = start(store).runner({ dedupFilePath }); const first = fire(routines).then(result => trigger === 'ALLOW' ? result : routines.resumeTrigger(result.checkpointId, { workloadToken: 'tok', approval: 'proof' })); first.catch(() => {}); await saved; if (fault === 'claim write') await first.catch(() => {});
+  // Another process gets the same trigger after the claim is stale.
+  const other = start(base); const next = other.runner({ dedupFilePath }); await age(next);
+  const [card] = await base.listPending(); const approve = async () => { for (const item of await base.listPending()) await other.runtime.resumeFromCheckpoint(item.checkpointId, 'proof', { workloadToken: 'tok' }); };
+  if (used) await approve();
+  const again = await fire(next); assert.deepEqual([again.status, again.checkpointId], used ? ['blocked', undefined] : ['suspended', card.checkpointId]);
+  await approve(); assert.equal(asked, 1, 'the payment is asked for once'); assert.equal(paid, 1);
+});
+
+test('a trigger can start again when its process stopped before its next approval was saved', async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'unsaved-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json');
+  let paid = 0; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const base = new InMemoryCheckpointStore(); const start = store => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store, pay: () => { paid++; return 'paid'; } }); let stopped; const crashed = new Promise(resolve => { stopped = resolve; });
+  const store = Object.create(base); store.save = () => { stopped(); return new Promise(() => {}); }; const fire = runner => runner.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  fire(start(store).runner({ dedupFilePath })).catch(() => {}); await crashed; const other = start(base); const next = other.runner({ dedupFilePath }); await age(next);
+  const again = await fire(next); assert.equal(again.status, 'suspended'); await other.runtime.resumeFromCheckpoint(again.checkpointId, 'proof', { workloadToken: 'tok' }); assert.equal(paid, 1);
+});
+
+test('a trigger whose approval was saved but not recorded does not ask again while that approval is resumed', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'trigger-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  let asked = 0; let paid = 0; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'routine.trigger' ? { outcome: 'HUMAN_APPROVAL', approvalId: `trigger-${++asked}` } : { outcome: 'ALLOW' } });
+  const { runner, store } = routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { pay: () => { paid++; return 'paid'; } }); const routines = runner({ dedupFilePath: join(dir, 'd.json') }); const fire = () => routines.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  const save = store.save.bind(store); const { dedupStore } = routines; const locked = dedupStore.locked; store.save = async record => { await save(record); dedupStore.locked = async () => { throw new Error('disk full'); }; return record; };
+  await assert.rejects(fire(), /disk full/); dedupStore.locked = locked; store.save = save; await age(routines);
+  const [card] = await store.listPending(); const claim = store.claimResuming.bind(store); let release; const gate = new Promise(resolve => { release = resolve; }); let claimed; const claiming = new Promise(resolve => { claimed = resolve; });
+  store.claimResuming = async id => { const record = await claim(id); claimed(); await gate; return record; };
+  const resumed = routines.resumeTrigger(card.checkpointId, { workloadToken: 'tok', approval: 'proof' }); await claiming;
+  assert.equal((await fire()).checkpointId, card.checkpointId); release(); assert.equal((await resumed).status, 'fired'); assert.equal(paid, 1); assert.equal((await store.listPending()).length, 0);
+});
+
+// A child skill approval whose attempt used one of its three steps and then failed to save the next approval.
+async function failedAttempt(t) {
+  let asked = 0; const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'skill.activate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' } : body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } : { outcome: 'ALLOW' } });
+  const { registry, skill } = payerSkill(); const { runtime, dispatcher, store } = system(url, { skillRegistry: registry }); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const { checkpointId, approvalId } = await runner.delegate({ parentHandle: handle, child: childOf({ skill }), ...tokens }); const input = { checkpointId, approvalId, approval: 'proof', childWorkloadToken: 'child-token' };
+  const attempt = async () => { const handoff = store.handoff; store.handoff = async () => { throw new Error('store down'); }; await assert.rejects(runner.resumeChild(input), /store down/); store.handoff = handoff; };
+  return { url, registry, runtime, dispatcher, store, runner, handle, input, attempt };
+}
+for (const close of ['deny', 'expire']) test(`a parent does not get back steps that a failed attempt used while the approval was being closed (${close})`, async t => {
+  const { store, runtime, runner, handle, input, attempt } = await failedAttempt(t); const inbox = new ApprovalInbox({ checkpointStore: store, runtime, delegationRunner: runner, approvalAdapter: { ...adapter, decide: async request => { await attempt(); return { ...request, accepted: true }; } } });
+  assert.equal(handle.remainingSteps, 3);
+  if (close === 'deny') await inbox.decide(input.checkpointId, { decision: 'deny' }, { name: 'Pat' });
+  else { const get = store.get.bind(store); store.get = async id => { const record = await get(id); store.get = get; await attempt(); store.items[id].expiresAt = record.expiresAt = new Date(0).toISOString(); return record; }; await inbox.get(input.checkpointId); }
+  assert.equal(handle.remainingSteps, 5, 'one of six steps is used');
+});
+
+test('a child skill approval counts the steps of an attempt that failed in another process while it was verified', async t => {
+  const { url, registry, store, input, attempt } = await failedAttempt(t); const other = system(url, { store, skillRegistry: registry }); let tried = false; const calls = [];
+  other.runtime.events.subscribe(event => { if (event.type === 'RUN_STARTED') calls.push(event); });
+  other.runtime.approvalAdapter = { ...adapter, verify: async request => { if (!tried) { tried = true; await attempt(); } return adapter.verify(request); } };
+  const result = await new DelegationRunner(other).resumeChild(input); assert.equal(result.status, 'suspended'); assert.equal(calls.length, 1);
+  assert.equal((await store.get(result.checkpoint.checkpointId)).resumePayload.state.maxSteps, 2, 'two of three steps are left');
+});
+
+test('a delegation is not resumed on steps that another attempt used while Kognita verified it', async t => {
+  const url = await kognita(t, { decide: body => body.toolName === 'agent.delegate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'del-ap' } : { outcome: 'ALLOW' } }); const { runtime, dispatcher, store } = system(url); let models = 0; runtime.events.subscribe(event => { if (event.type === 'RUN_STARTED') models++; });
+  let used = false; const runner = new DelegationRunner({ dispatcher, runtime, approvalAdapter: { ...adapter, verify: async request => { if (!used) { used = true; await store.claimResuming(checkpointId); await store.releaseResuming(checkpointId, { spentSteps: 1 }); } return adapter.verify(request); } } });
+  const { checkpointId } = await runner.delegate({ parentHandle: liveParent(runtime), child: childOf(), ...tokens }); const input = { checkpointId, approvalId: 'del-ap', approval: 'proof', ...tokens };
+  await assert.rejects(runner.resumeDelegation(input), /Checkpoint state conflict/); assert.equal(models, 0); assert.equal((await store.get(checkpointId)).status, 'approved');
+  assert.equal((await runner.resumeDelegation(input)).status, 'delegated');
+});

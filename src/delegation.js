@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { relative, isAbsolute } from 'node:path';
 import { createEnvironmentProfile } from './sandbox.js';
 import { decide, freeze, required, scrub, subset, token } from './step5-common.js';
-import { approvalCloser } from './checkpoints.js';
+import { approvalCloser, withSpentSteps } from './checkpoints.js';
 import { outcomeToBoundary } from './evolve.js';
 export class DelegationRunner {
   constructor({ dispatcher, runtime, checkpointStore, approvalAdapter, maxDelegationDepth = 2, hardStepCeiling = 100 }) { if (!(dispatcher instanceof GovernedToolDispatcher) || !(runtime instanceof GovernedRuntime) || !Number.isSafeInteger(maxDelegationDepth) || maxDelegationDepth < 1 || !Number.isSafeInteger(hardStepCeiling) || hardStepCeiling < 1) throw new TypeError('Invalid delegation configuration'); Object.assign(this, { dispatcher, runtime, checkpointStore: checkpointStore ?? runtime.checkpointStore, approvalAdapter: approvalAdapter ?? runtime.approvalAdapter, maxDelegationDepth, hardStepCeiling, runtimes: [runtime] }); runtime.settledReservations ??= new Map(); runtime.resumingChildren ??= new Map(); }
@@ -68,7 +68,7 @@ export class DelegationRunner {
     if (!this.checkpointStore) throw new Error('Checkpoint store required');
     const record = await this.checkpointStore.get(checkpointId);
     if (!record || record.kind !== 'delegation' || !['pending', 'approved'].includes(record.status)) throw new Error('Checkpoint is not pending');
-    if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { await this.checkpointStore.markClosed(checkpointId, 'expired', {}); this.releaseReservation(record); throw new Error('Checkpoint expired'); }
+    if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { this.releaseReservation(withSpentSteps(record, await this.checkpointStore.markClosed(checkpointId, 'expired', {}))); throw new Error('Checkpoint expired'); }
     if (!approvalId || String(approvalId) !== String(record.approvalId)) throw new Error('Approval ID mismatch');
     const { parent, child: approvedChild, lineage, runId, spentSteps = 0 } = record.resumePayload ?? record;
     if (!Number.isSafeInteger(spentSteps) || spentSteps < 0) throw new Error('Child step cap exceeded');
@@ -80,10 +80,15 @@ export class DelegationRunner {
     const restricted = this.restrictedDispatcher(child);
     const context = { runId: parent.runId, sessionId: parent.sessionId, agentId: parent.agentId, purpose: parent.purpose, subject: parent.subject, workloadToken };
     const verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: record.argumentsHash }, context);
-    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.releaseReservation(record); throw new Error(`Approval ${verified.status}`); }
+    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { this.releaseReservation(withSpentSteps(record, await this.checkpointStore.markClosed(checkpointId, verified.status, {}))); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true || typeof verified.approver !== 'string' || !verified.approver.trim() || String(verified.approvalId) !== String(record.approvalId) || verified.argumentsHash !== record.argumentsHash) throw new Error('Kognita did not verify the approval');
     const refs = { decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, approvalId: record.approvalId, outcome: 'ALLOW', evolveBoundary: outcomeToBoundary('ALLOW') };
-    await this.checkpointStore.claimResuming(checkpointId);
+    const claimed = withSpentSteps(record, await this.checkpointStore.claimResuming(checkpointId));
+    // Another attempt failed while Kognita verified this one, so this one would run on steps that are already used.
+    if ((claimed.resumePayload?.spentSteps ?? 0) !== spentSteps) {
+      if ((await this.checkpointStore.releaseResuming(checkpointId))?.status === 'expired') this.releaseReservation(claimed);
+      throw new Error('Checkpoint state conflict');
+    }
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: refs.decisionId, evidenceId: refs.evidenceId });
     let settled = false;
     try { const result = await this.execute(parent, child, lineage, runId, refs, credential, workloadToken, restricted, close); settled = true; await close(); return result; }
@@ -157,14 +162,13 @@ export class DelegationRunner {
   }
   // A child keeps its reservation while any approval of its own can still continue it.
   async #settleChild(runtime, record, resume) {
-    const { parentRunId, childRunId, saved } = reservationOf(record);
-    const settle = () => this.#settleReservation(parentRunId, childRunId, runtime.lastRunRemaining ?? saved);
+    const settle = current => { const { parentRunId, childRunId, saved } = reservationOf(withSpentSteps(record, current)); this.#settleReservation(parentRunId, childRunId, runtime.lastRunRemaining ?? saved); };
     try { const result = await resume(); if (result.status !== 'suspended') settle(); return result; }
     catch (error) {
       const current = await this.checkpointStore.get(record.checkpointId).catch(() => null);
       // If another request claimed this approval, that one is running the child and settles it.
       const ended = current && (current.status === 'resumed' ? runtime.claimedCheckpointId === record.checkpointId : !['pending', 'approved', 'resuming'].includes(current.status));
-      if (ended && !await this.#continues(runtime)) settle();
+      if (ended && !await this.#continues(runtime)) settle(current);
       throw error;
     } finally { this.#releaseRuntime(runtime); }
   }

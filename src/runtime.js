@@ -6,7 +6,7 @@ import { KognitaGatewayClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
 import { SkillRegistry } from './skills.js';
-import { approvalCloser } from './checkpoints.js';
+import { approvalCloser, withSpentSteps } from './checkpoints.js';
 import { scrub, freeze } from './step5-common.js';
 const durableResume = Symbol('durableResume');
 const activatedSkill = Symbol('activatedSkill');
@@ -136,8 +136,7 @@ export class GovernedRuntime {
     if (continuation && (activeRuns.get(this).has(runId) || reserved.has(runId))) throw new Error('Run already active');
     const release = continuation ? this.#hold(runId) : undefined;
     // A child's retries share its parent's reservation, so each one gets only the steps earlier attempts left.
-    const spentSteps = Number.isSafeInteger(record.resumePayload.spentSteps) ? Math.max(0, record.resumePayload.spentSteps) : 0;
-    const childSteps = continuation?.lineage ? (continuation.maxSteps ?? this.manifest.stepCap) - spentSteps : undefined;
+    let spentSteps = 0; let childSteps;
     let close; let running;
     try {
       const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
@@ -148,7 +147,11 @@ export class GovernedRuntime {
       close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId });
       this.toolGuards ??= new Map(); this.toolGuards.set(runId, close);
       this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, close);
-      if (childSteps !== undefined) this.lastRunRemaining = undefined;
+      if (continuation.lineage) {
+        // Read after the claim: another process may have failed an attempt while Kognita verified this one.
+        spentSteps = withSpentSteps(record, await this.checkpointStore.get(checkpointId)).resumePayload.spentSteps ?? 0;
+        childSteps = (continuation.maxSteps ?? this.manifest.stepCap) - spentSteps; this.lastRunRemaining = undefined;
+      }
       running = true;
       const result = await this.#executeRun({ ...continuation, ...(childSteps === undefined ? {} : { maxSteps: childSteps }), workloadToken: options.workloadToken, skill: { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 } }, activated, () => { release(); this.releaseHold?.(); });
       await close();

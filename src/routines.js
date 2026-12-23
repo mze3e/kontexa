@@ -138,7 +138,7 @@ export class RoutineRunner {
     const pending = listed.find(item => item.toolName === 'routine.trigger' && item.toolArgs?.idempotencyKey === key);
     if (pending) return pending;
     const claim = this.dedupStore ? await this.dedupStore.locked(store => store.items[key] ?? null) : null;
-    return this.#liveApproval(claim?.checkpointId, listed);
+    return await this.#liveApproval(claim?.nextCheckpointId, listed) ?? this.#liveApproval(claim?.checkpointId, listed);
   }
   #listOpen() { return this.checkpointStore.listPending({}, record => this.#releaseExpired(record)); }
   // A store can save a run's next approval and still report an error. That approval continues the run, so the
@@ -165,7 +165,9 @@ export class RoutineRunner {
     const scheduledMs = scheduledAt ? Date.parse(scheduledAt) : undefined;
     if (this.dedupStore) {
       const nonce = randomUUID();
-      const claimed = await this.dedupStore.locked(store => { const existing = store.items[key]; if (existing?.toolRan) return false; if (existing?.state === 'claimed' && Date.now() - Date.parse(existing.claimedAt ?? 0) > 30000) existing.state = 'retryable'; if (existing && existing.state !== 'retryable') return false; store.items[key] = { state: 'claimed', claimedAt: new Date().toISOString(), nonce, toolRan: false, ...(scheduledAt ? { scheduledAt, slotStart, routineId: routine.routineId } : {}) }; if (slotStart !== undefined) store.items[`last:${routine.routineId}`] = { slot: slotStart, scheduledAt: scheduledMs, at: scheduledMs }; return nonce; }, true);
+      const next = await this.dedupStore.locked(store => store.items[key]?.nextCheckpointId ?? null);
+      if (await this.#savedApproval(next)) return { ...base, status: 'blocked', decisionId: null, evidenceId: null, citations: [], reason: 'Duplicate trigger' };
+      const claimed = await this.dedupStore.locked(store => { const existing = store.items[key]; if (existing?.toolRan || (existing?.nextCheckpointId ?? null) !== next) return false; if (existing?.state === 'claimed' && Date.now() - Date.parse(existing.claimedAt ?? 0) > 30000) existing.state = 'retryable'; if (existing && existing.state !== 'retryable') return false; store.items[key] = { state: 'claimed', claimedAt: new Date().toISOString(), nonce, toolRan: false, ...(scheduledAt ? { scheduledAt, slotStart, routineId: routine.routineId } : {}) }; if (slotStart !== undefined) store.items[`last:${routine.routineId}`] = { slot: slotStart, scheduledAt: scheduledMs, at: scheduledMs }; return nonce; }, true);
       if (claimed) this.#claimNonces.set(key, claimed);
       if (!claimed) return { ...base, status: 'blocked', decisionId: null, evidenceId: null, citations: [], reason: 'Duplicate trigger' };
     }
@@ -175,6 +177,8 @@ export class RoutineRunner {
       const raced = await this.#openTrigger(key);
       if (raced) return openResult(base, refs, raced, args.routineHash);
       const checkpointId = randomUUID(); const createdAt = new Date().toISOString(); const { workloadToken, tokenExpiresAt, ...safeContext } = context;
+      // Recorded before the approval is saved, so that a later firing finds it also while it is being resumed.
+      if (!await this.#setClaim(key, { checkpointId })) throw new Error('Routine claim was lost');
       await this.checkpointStore.save({ checkpointId, runId: context.runId, sessionId: context.runId, agentId: context.agentId, ...refs, toolName: 'routine.trigger', toolArgs: args, argumentsHash: argumentsHash(args), status: 'pending', createdAt, updatedAt: createdAt, expiresAt: refs.expiresAt ?? null, resumePayload: { kind: 'routine', context: safeContext, event } });
       await this.#setClaim(key, { state: 'suspended', checkpointId });
       return { ...base, ...refs, status: 'suspended', checkpointId };
@@ -194,6 +198,9 @@ export class RoutineRunner {
     this.runtime.suspensionGuards ??= new Map();
     const suspensionGuard = async successor => {
       if (approval && !shared) await approval();
+      // Record the next approval before it is saved. If this process stops before it records the suspension, the trigger
+      // can still tell that its run goes on, and does not start it again.
+      if (successor && !await this.#setClaim(base.idempotencyKey, { nextCheckpointId: successor.checkpointId })) throw new Error('Routine claim was lost');
       asked = successor?.checkpointId;
       if (approval && shared) await approval(successor); else if (successor) await this.runtime.checkpointStore.save(successor);
     };
