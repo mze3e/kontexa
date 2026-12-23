@@ -928,3 +928,41 @@ test('a delegation is not resumed on steps that another attempt used while Kogni
   await assert.rejects(runner.resumeDelegation(input), /Checkpoint state conflict/); assert.equal(models, 0); assert.equal((await store.get(checkpointId)).status, 'approved');
   assert.equal((await runner.resumeDelegation(input)).status, 'delegated');
 });
+
+// Finding from the cumulative review of 1936466.
+for (const point of ['before the approval is saved', 'after the other process looked for it']) test(`a process that was paused while it saved a routine approval does not leave a second one (${point})`, async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'paused-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json');
+  let asked = 0; let paid = 0; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } : { outcome: 'ALLOW' } });
+  const base = new InMemoryCheckpointStore(); const start = store => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store, pay: () => { paid++; return 'paid'; } });
+  let paused; const pausing = new Promise(resolve => { paused = resolve; }); let wake; const awake = new Promise(resolve => { wake = resolve; });
+  const store = Object.create(base); store.save = async record => { paused(); await awake; return base.save(record); }; const fire = runner => runner.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  const slow = start(store).runner({ dedupFilePath }); const first = fire(slow); await pausing; const other = start(base); const next = other.runner({ dedupFilePath }); await age(next); let result;
+  if (point.startsWith('before')) { assert.equal((await fire(next)).status, 'suspended'); wake(); result = await first; assert.equal(result.status, 'failed'); assert.equal(result.checkpointId, undefined); }
+  // The other process finds no approval. Then this one wakes and saves it, and has not yet recorded that it is suspended.
+  else {
+    const locked = slow.dedupStore.locked.bind(slow.dedupStore); let writes = 0; let renewed; const renewal = new Promise(resolve => { renewed = resolve; }); let go; const gate = new Promise(resolve => { go = resolve; });
+    slow.dedupStore.locked = async (fn, write) => { if (write && ++writes === 2) { renewed(); await gate; } return locked(fn, write); };
+    const seen = Object.create(base); other.runtime.checkpointStore = seen; seen.get = async id => { const record = await base.get(id); wake(); await Promise.race([renewal, first]); return record; };
+    assert.equal((await fire(next)).status, 'blocked'); other.runtime.checkpointStore = base; go(); assert.equal((await first).status, 'suspended');
+  }
+  const cards = await base.listPending(); assert.equal(cards.length, 1, 'one approval is open'); await other.runtime.resumeFromCheckpoint(cards[0].checkpointId, 'proof', { workloadToken: 'tok' }); assert.equal(paid, 1);
+  assert.equal((await fire(next)).status, 'blocked'); assert.equal((await base.listPending()).length, 0);
+});
+
+test('a trigger approval that a paused process saved late does not start a routine that another approval started', async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'late-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json');
+  let triggers = 0; let asked = 0; const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'routine.trigger' ? { outcome: 'HUMAN_APPROVAL', approvalId: `trigger-${++triggers}` } : { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } });
+  const base = new InMemoryCheckpointStore(); const start = store => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store }); const fire = runner => runner.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  let paused; const pausing = new Promise(resolve => { paused = resolve; }); let wake; const awake = new Promise(resolve => { wake = resolve; }); const slow = Object.create(base); slow.save = async record => { paused(); await awake; return base.save(record); };
+  const first = fire(start(slow).runner({ dedupFilePath })); await pausing;
+  // The other process starts the routine and stops just after it saved the payment approval.
+  let stopped; const stop = new Promise(resolve => { stopped = resolve; }); const store = Object.create(base); store.handoff = async (...args) => { await base.handoff(...args); stopped(); return new Promise(() => {}); };
+  const other = start(store).runner({ dedupFilePath }); await age(other); const second = await fire(other); other.resumeTrigger(second.checkpointId, { workloadToken: 'tok', approval: 'proof' }).catch(() => {}); await stop;
+  wake(); const late = await first; assert.notEqual(late.checkpointId, second.checkpointId);
+  await assert.rejects(start(base).runner({ dedupFilePath }).resumeTrigger(late.checkpointId, { workloadToken: 'tok', approval: 'proof' }), /already ran/); assert.equal(asked, 1, 'the payment is asked for once'); assert.equal((await base.listPending()).length, 1);
+});
+
+test('a run does not call a tool outside its allowlist', async t => {
+  let paid = 0; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool() }); const { runtime } = system(url, { pay: () => { paid++; return 'paid'; } });
+  await assert.rejects(runtime.run({ messages: [], model: 'm', allowedTools: [] }), /Tool outside run allowlist/); assert.equal(paid, 0);
+});

@@ -203,6 +203,12 @@ export class RoutineRunner {
       if (successor && !await this.#setClaim(base.idempotencyKey, { nextCheckpointId: successor.checkpointId })) throw new Error('Routine claim was lost');
       asked = successor?.checkpointId;
       if (approval && shared) await approval(successor); else if (successor) await this.runtime.checkpointStore.save(successor);
+      // A process that was paused between those two writes can have lost its claim to another one, which then asks for an
+      // approval of its own. Renewing the claim shows that, and stops another process from taking it over from here on.
+      if (successor && !approval && !await this.#setClaim(base.idempotencyKey, { claimedAt: new Date().toISOString() }).catch(() => true)) {
+        await this.runtime.checkpointStore.markClosed(successor.checkpointId, 'cancelled', {}); asked = undefined;
+        throw new Error('Routine claim was lost');
+      }
     };
     this.runtime.suspensionGuards.set(context.runId, suspensionGuard);
     try {
@@ -261,7 +267,7 @@ export class RoutineRunner {
     if (prior && (prior.status === 'fired' || (prior.status === 'failed' && prior.retryable === false) || (prior.status === 'suspended' && prior.checkpointId !== checkpointId))) { executionSettled = true; throw new Error('Routine already ran or execution completed'); }
     if (this.dedupStore) {
       const nonce = randomUUID();
-      const claimed = await this.dedupStore.locked(store => { const existing = store.items[idempotencyKey]; if (existing?.toolRan || existing?.state === 'completed' || (existing?.state === 'suspended' && existing.checkpointId !== checkpointId)) return false; store.items[idempotencyKey] = { ...(existing ?? {}), state: 'claimed', claimedAt: new Date().toISOString(), nonce, toolRan: false }; return nonce; }, true);
+      const claimed = await this.dedupStore.locked(store => { const existing = store.items[idempotencyKey]; if (existing?.toolRan || existing?.state === 'completed' || (existing?.state === 'suspended' && existing.checkpointId !== checkpointId) || (existing?.checkpointId ?? checkpointId) !== checkpointId) return false; store.items[idempotencyKey] = { ...(existing ?? {}), state: 'claimed', claimedAt: new Date().toISOString(), nonce, toolRan: false }; return nonce; }, true);
       if (!claimed) { executionSettled = true; throw new Error('Routine tool already ran or execution completed'); }
       this.#claimNonces.set(idempotencyKey, claimed);
     }
