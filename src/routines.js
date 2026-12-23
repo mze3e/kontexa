@@ -20,6 +20,10 @@ export class RoutineRegistry {
 function routineDefinition(routine) {
   return { routineId: routine.routineId, purpose: routine.purpose, subject: routine.subject, agentId: routine.agentId, useCase: routine.useCase ?? routine.purpose, model: routine.model ?? '', messages: routine.messages ?? [], scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], maxSteps: routine.maxSteps, profileHash: routine.profileHash, skill: routine.skill ?? null, trigger: routine.trigger };
 }
+function openResult(base, refs, open, routineHash) {
+  const result = { ...base, ...refs, status: 'suspended', checkpointId: open.checkpointId, approvalId: open.approvalId, decisionId: open.decisionId, evidenceId: open.evidenceId, citations: open.citations ?? [] };
+  return open.toolName === 'routine.trigger' && open.toolArgs?.routineHash !== routineHash ? { ...result, status: 'blocked', reason: 'Open approval belongs to an earlier routine definition' } : result;
+}
 export class RoutineRunner {
   #firings = new Map();
   #lastSlot = new Map();
@@ -67,9 +71,10 @@ export class RoutineRunner {
       if (Number.isFinite(previousSlot) && slotStart <= previousSlot && Number.isFinite(previousScheduled) && time - previousScheduled >= t.intervalMs - elapsedToleranceMs && (previousSlot + t.intervalMs) - time <= edgeWindow) slotStart = previousSlot + t.intervalMs;
       let retrySlot = this.#retrySlotStarts.get(`${routineId}:${new Date(time).toISOString()}`) ?? (this.dedupStore ? await this.dedupStore.locked(store => Object.values(store.items).find(item => item?.state === 'retryable' && item.routineId === routineId && item.scheduledAt === new Date(time).toISOString())?.slotStart) : undefined);
       if (!Number.isFinite(retrySlot)) {
-        const pending = this.#retryByRoutine.get(routineId) ?? (this.dedupStore ? await this.dedupStore.locked(store => Object.values(store.items).find(item => item?.state === 'retryable' && item.routineId === routineId)) : undefined);
-        const pendingScheduled = pending ? Date.parse(pending.scheduledAt) : NaN;
-        if (Number.isFinite(pendingScheduled) && Number.isFinite(pending.slotStart) && time >= pendingScheduled && time - pendingScheduled < t.intervalMs - elapsedToleranceMs) retrySlot = pending.slotStart;
+        const candidates = this.dedupStore ? await this.dedupStore.locked(store => Object.values(store.items).filter(item => item?.state === 'retryable' && item.routineId === routineId)) : [];
+        if (this.#retryByRoutine.has(routineId)) candidates.push(this.#retryByRoutine.get(routineId));
+        const pending = candidates.map(item => ({ slotStart: item.slotStart, scheduled: Date.parse(item.scheduledAt) })).filter(item => Number.isFinite(item.slotStart) && time >= item.scheduled && time - item.scheduled < t.intervalMs - elapsedToleranceMs).sort((a, b) => b.scheduled - a.scheduled)[0];
+        if (pending) retrySlot = pending.slotStart;
       }
       if (Number.isFinite(retrySlot)) slotStart = retrySlot;
       const current = Math.floor(now / t.intervalMs) * t.intervalMs;
@@ -105,9 +110,11 @@ export class RoutineRunner {
     if (refs.outcome !== 'ALLOW' && refs.outcome !== 'HUMAN_APPROVAL') return { ...base, ...refs, status: 'blocked' };
     // Only a caller authenticated and authorized by Kognita can inspect an open approval.
     const open = await this.#openTrigger(key);
-    if (open) return { ...base, ...refs, status: 'suspended', checkpointId: open.checkpointId, approvalId: open.approvalId, decisionId: open.decisionId, evidenceId: open.evidenceId, citations: open.citations ?? [] };
+    if (open) return openResult(base, refs, open, args.routineHash);
     if (this.#firings.has(key)) {
       const prior = await this.#firings.get(key);
+      const next = prior?.status === 'suspended' && this.checkpointStore ? await this.#liveApproval(prior.checkpointId, await this.#listOpen()) : null;
+      if (next) return openResult(base, refs, next, args.routineHash);
       if (prior?.status === 'fired' || prior?.status === 'suspended') return { ...base, ...refs, status: 'blocked', reason: 'Duplicate trigger' };
       return prior;
     }
@@ -127,12 +134,18 @@ export class RoutineRunner {
   }
   async #openTrigger(key) {
     if (!this.checkpointStore) return null;
-    const pending = (await this.checkpointStore.listPending({}, record => this.#releaseExpired(record))).find(item => item.toolName === 'routine.trigger' && item.toolArgs?.idempotencyKey === key);
+    const listed = await this.#listOpen();
+    const pending = listed.find(item => item.toolName === 'routine.trigger' && item.toolArgs?.idempotencyKey === key);
     if (pending) return pending;
     const claim = this.dedupStore ? await this.dedupStore.locked(store => store.items[key] ?? null) : null;
-    if (!claim?.checkpointId) return null;
-    const record = await this.checkpointStore.get(claim.checkpointId);
-    return record && ['pending', 'approved', 'resuming'].includes(record.status) ? record : null;
+    return this.#liveApproval(claim?.checkpointId, listed);
+  }
+  #listOpen() { return this.checkpointStore.listPending({}, record => this.#releaseExpired(record)); }
+  // The inbox resumes a run's later approvals through the runtime, so follow the run to the one that is open now.
+  async #liveApproval(checkpointId, listed) {
+    const record = checkpointId ? await this.checkpointStore.get(checkpointId) : null;
+    if (!record || ['pending', 'approved', 'resuming'].includes(record.status)) return record;
+    return listed.find(item => item.runId === record.runId) ?? null;
   }
   async #markToolRan(key, nonce) {
     if (!this.dedupStore) return;
@@ -153,7 +166,7 @@ export class RoutineRunner {
     if (refs.outcome === 'HUMAN_APPROVAL') {
       if (!this.checkpointStore || !refs.approvalId) { await this.#setClaim(key, { state: 'retryable' }); return { ...base, ...refs, status: 'blocked', reason: 'Checkpoint store and approval ID required' }; }
       const raced = await this.#openTrigger(key);
-      if (raced) return { ...base, ...refs, status: 'suspended', checkpointId: raced.checkpointId, approvalId: raced.approvalId, decisionId: raced.decisionId, evidenceId: raced.evidenceId, citations: raced.citations ?? [] };
+      if (raced) return openResult(base, refs, raced, args.routineHash);
       const checkpointId = randomUUID(); const createdAt = new Date().toISOString(); const { workloadToken, tokenExpiresAt, ...safeContext } = context;
       await this.checkpointStore.save({ checkpointId, runId: context.runId, sessionId: context.runId, agentId: context.agentId, ...refs, toolName: 'routine.trigger', toolArgs: args, argumentsHash: argumentsHash(args), status: 'pending', createdAt, updatedAt: createdAt, expiresAt: refs.expiresAt ?? null, resumePayload: { kind: 'routine', context: safeContext, event } });
       await this.#setClaim(key, { state: 'suspended', checkpointId });
@@ -215,8 +228,6 @@ export class RoutineRunner {
     await this.checkpointStore.claimResuming(checkpointId);
     const { routineId, triggerType, triggerId, idempotencyKey } = record.toolArgs;
     let executionSettled = false;
-    let toolRan = false;
-    let unsubscribe = () => {};
     try {
     const prior = await this.#firings.get(idempotencyKey);
     if (prior && (prior.status === 'fired' || (prior.status === 'failed' && prior.retryable === false) || (prior.status === 'suspended' && prior.checkpointId !== checkpointId))) { executionSettled = true; throw new Error('Routine already ran or execution completed'); }
@@ -226,17 +237,17 @@ export class RoutineRunner {
       if (!claimed) { executionSettled = true; throw new Error('Routine tool already ran or execution completed'); }
       this.#claimNonces.set(idempotencyKey, claimed);
     }
-    unsubscribe = this.runtime.events.subscribe(item => { if (item?.runId === record.runId && item.type === 'TOOL_CALL_END') toolRan = true; });
       const result = await this.#execute({ routine, base: { routineId, triggerType, triggerId, idempotencyKey }, context, event: record.resumePayload.event && freeze(structuredClone(record.resumePayload.event)), refs: { decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, evolveBoundary: record.evolveBoundary }, scheduledAt: record.toolArgs.scheduledAt });
-      if (result.status === 'failed' && result.retryable && !toolRan) { await this.checkpointStore.releaseResuming(checkpointId); this.#firings.delete(idempotencyKey); return result; }
+      // #execute reports retryable only when no handler was allowed to start; a tool event alone does not mean one ran.
+      if (result.status === 'failed' && result.retryable) { await this.checkpointStore.releaseResuming(checkpointId); this.#firings.delete(idempotencyKey); return result; }
       executionSettled = true;
       this.#firings.set(idempotencyKey, Promise.resolve(result));
       await this.checkpointStore.markResumed(checkpointId, { decisionId: record.decisionId, evidenceId: record.evidenceId });
       return result;
     } catch (error) {
-      if (!toolRan && !executionSettled) await this.checkpointStore.releaseResuming(checkpointId);
+      if (!executionSettled) await this.checkpointStore.releaseResuming(checkpointId);
       else { try { await this.checkpointStore.markResumed(checkpointId, { decisionId: record.decisionId, evidenceId: record.evidenceId }); } catch { /* payment already happened */ } }
       throw error;
-    } finally { unsubscribe(); }
+    }
   }
 }

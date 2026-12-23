@@ -368,10 +368,10 @@ test('runtime rejects tools requiring missing delegated permissions or scopes', 
   dispatcher.register('read', handler);
   const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'u', authorityLevel:'Suggest', stepCap:1 }, gateway, dispatcher });
   for (const requirements of [{ requiredPermissions:['view'] }, { requiredScopes:['read'] }]) {
-    Object.assign(handler, requirements);
+    Object.assign(handler, { requiredPermissions: undefined, requiredScopes: undefined }, requirements);
     dispatcher.handlers.get('read').requiredPermissions = handler.requiredPermissions;
     dispatcher.handlers.get('read').requiredScopes = handler.requiredScopes;
-    await assert.rejects(runtime.run({ messages:[], model:'m', permissions:[], scopes:[], tools:[{ type:'function', function:{ name:'read', requiredPermissions:[], requiredScopes:[] } }] }), /denied/);
+    await assert.rejects(runtime.run({ messages:[], model:'m', permissions:[], scopes:[], tools:[{ type:'function', function:{ name:'read', requiredPermissions:[], requiredScopes:[] } }] }), requirements.requiredScopes ? /scopes denied/ : /permissions denied/);
   }
 });
 

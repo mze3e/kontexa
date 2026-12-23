@@ -67,6 +67,18 @@ function collectGovernance(value, found, seen = new Set()) {
   const content = Array.isArray(value.content) ? value.content : Array.isArray(value.result?.content) ? value.result.content : [];
   for (const item of content) if (item?.type === 'text' && typeof item.text === 'string') { try { collectGovernance(JSON.parse(item.text), found, seen); } catch {} }
 }
+// Locations that carried an outcome before the governance envelope. Only exact blocking values count,
+// so a tool's own JSON is never read as an unknown outcome and never as an ALLOW.
+function legacyOutcomes(value) {
+  const found = [];
+  const read = (source, keys) => { for (const key of keys) if (source && typeof source === 'object' && ['DENY', 'ESCALATE', 'HUMAN_APPROVAL'].includes(source[key])) found.push({ source, outcome: source[key] }); };
+  read(value?.data, ['outcome', 'decision', 'status']);
+  for (const item of Array.isArray(value?.result?.content) ? value.result.content : []) if (item?.type === 'text' && typeof item.text === 'string') {
+    let parsed; try { parsed = JSON.parse(item.text); } catch { continue; }
+    read(parsed?.data, ['outcome']); read(parsed?.error?.data, ['outcome']);
+  }
+  return found;
+}
 function kognitaProxyOutcome(value) {
   const data = value?.error?.data;
   if (!data || typeof data !== 'object' || Array.isArray(data) || data.outcome === undefined) return null;
@@ -95,20 +107,23 @@ function proxyReference(value, camel, snake) {
 function governanceOutcome(value, status) {
   const found = [];
   collectGovernance(value, found);
+  found.push(...legacyOutcomes(value));
   const proxy = kognitaProxyOutcome(value);
   if (proxy) found.push(proxy);
   const httpOutcome = ({ 403: 'DENY', 409: 'ESCALATE', 202: 'HUMAN_APPROVAL' })[status];
-  if (httpOutcome && !proxy) found.push({ source: value?.error?.data ?? value, outcome: httpOutcome });
+  if (httpOutcome && !proxy) found.push({ source: value?.error?.data ?? value, outcome: httpOutcome, http: true });
   found.sort((a, b) => GOVERNANCE_ORDER.indexOf(a.outcome) - GOVERNANCE_ORDER.indexOf(b.outcome));
   const selected = found[0];
   if (selected && selected.outcome !== 'ALLOW') {
     const error = new Error(`Tool ${selected.outcome.toLowerCase()}`); error.governanceOutcome = selected.outcome;
+    // A bare HTTP status has no envelope of its own, so its approval ID may sit in the result.
+    const nested = selected.http ? [value?.result, value?.result?.structuredContent].find(item => knownId(item?.approvalId) ?? knownId(item?.approval_id)) : undefined;
     // Kognita 0.9.0 stores Approval.id and EvidenceEvent.id as integers. The MCP
     // denial body carries request_id and citations; those are not those IDs.
-    const approvalId = knownId(selected.source?.approvalId) ?? knownId(selected.source?.approval_id) ?? proxyReference(value, 'approvalId', 'approval_id');
+    const approvalId = knownId(selected.source?.approvalId) ?? knownId(selected.source?.approval_id) ?? proxyReference(value, 'approvalId', 'approval_id') ?? knownId(nested?.approvalId) ?? knownId(nested?.approval_id);
     const decisionId = knownId(selected.source?.decisionId) ?? knownId(selected.source?.decision_id) ?? proxyReference(value, 'decisionId', 'decision_id');
     const evidenceId = knownId(selected.source?.evidenceId) ?? knownId(selected.source?.evidence_id) ?? proxyReference(value, 'evidenceId', 'evidence_id');
-    const expiresAt = selected.source?.expiresAt ?? value?.error?.data?.expiresAt ?? value?.governance?.expiresAt;
+    const expiresAt = selected.source?.expiresAt ?? value?.error?.data?.expiresAt ?? value?.governance?.expiresAt ?? nested?.expiresAt;
     if (approvalId) error.approvalId = approvalId;
     if (decisionId) error.decisionId = decisionId;
     if (evidenceId) error.evidenceId = evidenceId;
@@ -124,7 +139,9 @@ export class KognosClient {
   async call(toolName, args, context, approval) {
     if (!FIRM_BRAIN_TOOLS.includes(toolName)) throw new Error('Tool is not allowed');
     if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
-    return this.dispatcher.dispatch({ toolName, args, context, approval });
+    // No runtime ends a direct call's run, so its session stays cached but evictable unless holdRun pins it.
+    const key = JSON.stringify([context.runId, context.agentId, context.principalId ?? null]); const held = this.liveRuns?.has(key);
+    try { return await this.dispatcher.dispatch({ toolName, args, context, approval }); } finally { if (!held) this.liveRuns?.delete(key); }
   }
   register() {
     for (const name of FIRM_BRAIN_TOOLS) if (this.dispatcher.handlers.has(name)) throw new Error('Duplicate tool registration');
@@ -136,7 +153,7 @@ export class KognosClient {
     this.dispatcher.releaseRun = runId => { previous?.(runId); this.releaseRun(runId); };
   }
   proposeMemory(kind, payload, context, approval) { return this.call('propose', { kind, payload }, context, approval); }
-  releaseRun(runId) { for (const key of [...this.sessions.keys()]) { try { if (JSON.parse(key)[0] === runId) { this.sessions.delete(key); this.liveRuns?.delete(key); } } catch { /* ignore non-session keys */ } } }
+  releaseRun(runId) { for (const key of new Set([...this.sessions.keys(), ...(this.liveRuns ?? [])])) { try { if (JSON.parse(key)[0] === runId) { this.sessions.delete(key); this.liveRuns?.delete(key); } } catch { /* ignore non-session keys */ } } }
   holdRun(runId, agentId, principalId) { this.liveRuns ??= new Set(); this.liveRuns.add(JSON.stringify([runId, agentId, principalId ?? null])); }
   async #invoke(toolName, args, context) {
     if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
@@ -146,7 +163,7 @@ export class KognosClient {
     try {
       return await Promise.race([timeout, (async () => {
         const id = randomUUID(); const meta = Object.fromEntries(['runId', 'sessionId', 'agentId', 'subject', 'purpose', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions'].filter(k => context[k] !== undefined).map(k => [k, context[k]])); if (context.lineage?.rootRunId) meta.rootRunId = context.lineage.rootRunId; for (const key of ['decisionId', 'evidenceId', 'argumentsHash', 'approvalId', 'idempotencyKey']) if (context.governance?.[key] !== undefined) meta[key] = context.governance[key]; const callArgs = args; const sessionKey = JSON.stringify([context.runId, context.agentId, context.principalId ?? null]); this.activeSessions.add(sessionKey); const sessionId = this.sessions.get(sessionKey); const response = await this.fetch(url.href, { method: 'POST', redirect: 'error', signal: controller.signal, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION, ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}), ...contextHeaders({ ...context, workloadToken: undefined }), Authorization: `Bearer ${context.workloadToken}`, 'X-Kognita-Purpose': context.purpose }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: callArgs, _meta: meta } }) });
-        if (response.status === 404) this.sessions.delete(sessionKey); else { const session = response.headers.get('mcp-session-id'); if (session) { this.sessions.delete(sessionKey); this.sessions.set(sessionKey, session); this.liveRuns ??= new Set(); this.liveRuns.add(sessionKey); while (this.sessions.size > 64) { const oldest = [...this.sessions.keys()].find(key => !this.activeSessions.has(key) && !this.liveRuns.has(key)); if (!oldest) break; this.sessions.delete(oldest); } } }
+        if (response.status === 404) { this.sessions.delete(sessionKey); this.liveRuns?.delete(sessionKey); } else { const session = response.headers.get('mcp-session-id'); if (session) { this.sessions.delete(sessionKey); this.sessions.set(sessionKey, session); this.liveRuns ??= new Set(); this.liveRuns.add(sessionKey); while (this.sessions.size > 64) { const oldest = [...this.sessions.keys()].find(key => !this.activeSessions.has(key) && !this.liveRuns.has(key)); if (!oldest) break; this.sessions.delete(oldest); } } }
         let size = 0; const chunks = []; if (response.body) for await (const chunk of response.body) { size += chunk.length; if (size > this.profile.maxOutputBytes) throw new Error('MCP response exceeds limit'); chunks.push(Buffer.from(chunk)); }
         let data; const raw = Buffer.concat(chunks).toString('utf8'); try { if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) { const messages = raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(JSON.parse); data = messages.find(message => message.id === id); } else data = JSON.parse(raw); } catch { governanceOutcome(undefined, response.status); throw new Error('Invalid MCP response'); } governanceOutcome(data, response.status); if (!response.ok) throw new Error('MCP request failed');
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result') || data.result?.isError) throw new Error('MCP request failed');

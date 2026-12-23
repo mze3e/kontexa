@@ -368,15 +368,24 @@ test('a process that loses its claim does not keep blocking a trigger another pr
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 1 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   // Process A claims the trigger and hangs long enough to go stale.
   const runnerA = new RoutineRunner({ registry, dispatcher, runtime, dedupFilePath });
-  runtime.run = async () => { await new Promise(resolve => setTimeout(resolve, 50)); throw new Error('A hangs then fails'); };
+  const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+  const aStarted = deferred(); const bStarted = deferred(); const releaseA = deferred();
+  const claim = () => runnerA.dedupStore.locked(store => Object.values(store.items).find(item => item?.nonce));
+  runtime.run = async () => { aStarted.resolve(); await releaseA.promise; throw new Error('A hangs then fails'); };
   const pendingA = runnerA.fire({ routineId: 'job', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await aStarted.promise;
+  const nonceA = (await claim()).nonce;
   await runnerA.dedupStore.locked(store => { for (const item of Object.values(store.items)) if (item?.state === 'claimed') item.claimedAt = new Date(0).toISOString(); }, true);
   // Process B steals the stale claim and also fails without running the tool.
   const runnerB = new RoutineRunner({ registry, dispatcher, runtime, dedupFilePath });
-  const resultB = await runnerB.fire({ routineId: 'job', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  runtime.run = async () => { bStarted.resolve(); throw new Error('B fails before a tool'); };
+  const pendingB = runnerB.fire({ routineId: 'job', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
+  await bStarted.promise;
+  assert.notEqual((await claim()).nonce, nonceA, 'B must own the claim before A fails');
+  const resultB = await pendingB;
   assert.equal(resultB.status, 'failed');
   assert.equal(resultB.retryable, true);
+  releaseA.resolve();
   assert.notEqual((await pendingA).status, 'fired');
   // A later retry (which could land back on process A) must not be blocked by A's own stale cache.
   runtime.run = async () => ({ status: 'finished' });
@@ -495,7 +504,7 @@ test('E2E: a live parent with step cap 6 stays within budget after a real child 
   const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 6 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
   const handle = runtime.registerRun({ context: { runId: 'live', agentId: 'parent' }, maxSteps: 6, steps: 1 });
-  handle.reserveSteps(3);
+  handle.reserveSteps(3, 'child-run');
   const parent = { agentId: 'parent', useCase: 'research', runId: 'live', sessionId: 's', purpose: 'research', subject: 's' };
   const child = { agentId: 'child', maxSteps: 3, allowedTools: [], messages: [], model: 'm', sandboxProfile: profile, profileHash: profile.profileHash };
   await store.save({ checkpointId: 'live-outage', kind: 'delegation', runId: 'live', agentId: 'parent', approvalId: 'ap', decisionId: 'd', evidenceId: 'e', toolName: 'agent.delegate', argumentsHash: 'hash', status: 'approved', resumePayload: { kind: 'delegation', parent, child, lineage: { rootAgentId: 'parent', rootRunId: 'live', delegationDepth: 1 }, runId: 'child-run', reservedSteps: 3 } });
@@ -541,9 +550,9 @@ test('denying an approved delegation refunds its live parent reservation', async
   const store = new InMemoryCheckpointStore(); const dispatcher = new GovernedToolDispatcher({ proxyUrl: 'http://localhost' });
   const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap: 6 }, gateway: new KognitaGatewayClient({ gatewayUrl: 'http://localhost' }), dispatcher });
   const handle = runtime.registerRun({ context: { runId: 'live', agentId: 'parent' }, maxSteps: 6, steps: 1 });
-  handle.reserveSteps(3); assert.equal(handle.remainingSteps, 2);
+  handle.reserveSteps(3, 'child-run'); assert.equal(handle.remainingSteps, 2);
   const runner = new DelegationRunner({ dispatcher, runtime, checkpointStore: store });
-  await store.save({ checkpointId: 'deny-refund', kind: 'delegation', runId: 'live', toolName: 'agent.delegate', status: 'pending', approvalId: 'a', resumePayload: { kind: 'delegation', reservedSteps: 3 } });
+  await store.save({ checkpointId: 'deny-refund', kind: 'delegation', runId: 'live', toolName: 'agent.delegate', status: 'pending', approvalId: 'a', resumePayload: { kind: 'delegation', runId: 'child-run', reservedSteps: 3 } });
   const inbox = new ApprovalInbox({ checkpointStore: store, runtime, delegationRunner: runner, approvalAdapter: { decide: async request => ({ ...request, accepted: true }) } });
   await inbox.decide('deny-refund', { decision: 'deny' }, { name: 'Pat' });
   assert.equal(handle.remainingSteps, 5);

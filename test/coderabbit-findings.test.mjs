@@ -1,0 +1,434 @@
+import http from 'node:http';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { GovernedRuntime } from '../src/runtime.js';
+import { GovernedToolDispatcher, argumentsHash } from '../src/dispatcher.js';
+import { KognitaGatewayClient } from '../src/gateway.js';
+import { SkillRegistry, computeSkillHash } from '../src/skills.js';
+import { KognosClient } from '../src/kognos.js';
+import { RoutineRegistry, RoutineRunner } from '../src/routines.js';
+import { DelegationRunner } from '../src/delegation.js';
+import { createEnvironmentProfile } from '../src/sandbox.js';
+import { FileCheckpointStore, InMemoryCheckpointStore } from '../src/checkpoints.js';
+import { ApprovalInbox } from '../src/approvals.js';
+import { scrub } from '../src/step5-common.js';
+
+// Each test names the CodeRabbit thread (r…) or architecture finding (A…) it covers.
+const refs = { decisionId: 'decision', evidenceId: 'evidence', citations: ['source'] };
+const profile = createEnvironmentProfile({ workspaceRoot: process.cwd() });
+const adapter = { verify: async request => ({ ...request, approved: true, approver: 'Pat' }), decide: async request => ({ ...request, accepted: true, approval: 'proof' }) };
+const authority = { purpose: 'research', subject: 's', allowedTools: ['pay'], scopes: [], entitlements: [], permissions: [], sandboxProfile: profile, profileHash: profile.profileHash, useCase: 'research' };
+const callTool = (name = 'pay', args = '{}') => ({ role: 'assistant', tool_calls: [{ id: 'c', function: { name, arguments: args } }] });
+const done = { role: 'assistant', content: 'done' };
+const usedTool = body => (body.messages ?? []).some(message => message.role === 'tool');
+
+async function read(req) { let raw = ''; for await (const chunk of req) raw += chunk; return JSON.parse(raw || '{}'); }
+// chat(body, agent) returns a message, or null for a model outage. decide(body) returns the decision fields.
+async function kognita(t, { chat = () => done, decide = () => ({ outcome: 'ALLOW' }), mcp } = {}) {
+  const server = http.createServer(async (req, res) => {
+    const body = await read(req);
+    const send = (value, status = 200) => { res.statusCode = status; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
+    if (req.url === '/mcp') return mcp(body, req, res, send);
+    if (req.url.includes('/chat/')) { const message = await chat(body, req.headers['x-kognita-agent-id'], req.headers['x-kognita-run-id']); return message ? send({ ...refs, choices: [{ message }] }) : send({}, 500); }
+    const decision = decide(body);
+    send({ ...refs, ...decision, ...(body.approval && decision.outcome === 'ALLOW' ? { approval: { approved: true, approver: 'Pat', decisionId: refs.decisionId, evidenceId: refs.evidenceId, runId: body.runId, agentId: body.agentId, toolName: body.toolName, argumentsHash: body.argumentsHash } } : {}) });
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+function system(url, { store = new InMemoryCheckpointStore(), stepCap = 6, pay = () => 'paid', agentId = 'parent', skillRegistry } = {}) {
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url }); dispatcher.register('pay', pay, profile.profileHash);
+  const runtime = new GovernedRuntime({ manifest: { agentId, useCase: 'research', authorityLevel: 'Act with approval', stepCap }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher, checkpointStore: store, approvalAdapter: adapter, skillRegistry });
+  return { store, dispatcher, runtime };
+}
+function payerSkill() {
+  const registry = new SkillRegistry(); const manifest = { name: 'payer', version: '1.0.0', instructions: 'Pay', declaredTools: ['pay'], declaredPermissions: { purpose: 'research', scopes: [], entitlements: [] } };
+  const sha256 = computeSkillHash(manifest); registry.register({ ...manifest, sha256 });
+  return { registry, skill: { name: 'payer', version: '1.0.0', sha256 } };
+}
+const parentRun = { messages: [], model: 'm', runId: 'parent-run', sessionId: 's', workloadToken: 'parent-token', ...authority, decisionId: 'd', evidenceId: 'e' };
+const childOf = (extra = {}) => ({ ...authority, agentId: 'child', maxSteps: 3, messages: [], model: 'm', ...extra });
+const tokens = { workloadToken: 'parent-token', childWorkloadToken: 'child-token' };
+function liveParent(runtime) { const handle = runtime.registerRun({ context: { runId: 'parent-run', sessionId: 's', agentId: 'parent', ...authority, decisionId: 'd', evidenceId: 'e', workloadToken: 'parent-token' }, allowedTools: ['pay'], sandboxProfile: profile, maxSteps: runtime.manifest.stepCap, steps: 0 }); return handle; }
+function kognos(url, dispatcher) {
+  const client = new KognosClient({ dispatcher, proxyUrl: `${url}/mcp`, profile: { workspaceRoot: '.', allowedHosts: [`127.0.0.1:${new URL(url).port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true } }); client.register(); return client;
+}
+const direct = { agentId: 'parent', runId: 'direct', workloadToken: 'tok', purpose: 'research' };
+
+test('r5014662796: legacy denial locations stop a call and business data does not', async t => {
+  let make; const url = await kognita(t, { mcp: (body, _req, _res, send) => send({ jsonrpc: '2.0', id: body.id, ...make() }) });
+  const client = kognos(url, new GovernedToolDispatcher({ proxyUrl: url }));
+  const text = value => ({ result: { content: [{ type: 'text', text: JSON.stringify(value) }] } });
+  for (const outcome of ['DENY', 'ESCALATE']) for (const body of [{ data: { outcome }, result: {} }, { data: { status: outcome }, result: {} }, text({ data: { outcome } }), text({ error: { data: { outcome } } })]) {
+    make = () => body; await assert.rejects(client.call('health', {}, direct), error => error.outcome === outcome, JSON.stringify(body));
+  }
+  // An ALLOW elsewhere cannot outrank the legacy denial.
+  make = () => ({ governance: { outcome: 'ALLOW' }, data: { outcome: 'DENY' }, result: {} });
+  await assert.rejects(client.call('health', {}, direct), error => error.outcome === 'DENY');
+  make = () => ({ data: { outcome: 'HUMAN_APPROVAL', approvalId: 'legacy-ap' }, result: {} });
+  assert.equal((await client.call('health', {}, direct)).checkpoint.approvalId, 'legacy-ap');
+  for (const body of [{ data: { outcome: 'settled', status: 'OK' }, result: {} }, text({ data: { outcome: 'won', status: 'DENY' } }), text({ status: 'DENY' }), text({ data: { outcome: 'denied' } }), { result: { status: 'DENY' } }]) {
+    make = () => body; assert.equal((await client.call('health', {}, direct)).status, 'executed', JSON.stringify(body));
+  }
+});
+
+test('r5014662809: an HTTP 202 suspension keeps the approval ID nested in the result', async t => {
+  let result; const url = await kognita(t, { chat: () => callTool('health'), mcp: (body, _req, _res, send) => send({ jsonrpc: '2.0', id: body.id, result }, 202) });
+  for (result of [{ approvalId: 'nested', expiresAt: '2099-01-01T00:00:00Z' }, { structuredContent: { approval_id: 'nested', expiresAt: '2099-01-01T00:00:00Z' } }]) {
+    const { runtime, dispatcher, store } = system(url); kognos(url, dispatcher);
+    const run = await runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research' });
+    const saved = await store.get(run.checkpoint.checkpointId);
+    assert.equal(saved.approvalId, 'nested'); assert.equal(saved.expiresAt, '2099-01-01T00:00:00Z');
+  }
+  // An ID in business data is not borrowed when a governance envelope chose the outcome.
+  result = { approvalId: 'business', governance: { outcome: 'HUMAN_APPROVAL' } };
+  const { runtime, dispatcher } = system(url); kognos(url, dispatcher);
+  await assert.rejects(runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research' }), /Missing Kognita approval ID/);
+});
+
+test('r5014662742: child suspension and resumed delegation return every declared reference', async t => {
+  const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : body.toolName === 'agent.delegate' && body.arguments.child.model === 'ask' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'del-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const suspended = await runner.delegate({ parentHandle: handle, child: childOf(), ...tokens });
+  assert.deepEqual([suspended.status, suspended.citations, suspended.outcome, suspended.evolveBoundary], ['suspended', ['source'], 'HUMAN_APPROVAL', 'Ask first']);
+  const asked = await runner.delegate({ parentHandle: handle, child: childOf({ model: 'ask', allowedTools: [], messages: [{ role: 'tool', content: 'x' }] }), ...tokens });
+  const resumed = await runner.resumeDelegation({ checkpointId: asked.checkpointId, approvalId: 'del-ap', approval: 'proof', ...tokens });
+  assert.deepEqual([resumed.status, resumed.outcome, resumed.evolveBoundary], ['delegated', 'ALLOW', 'Always do']);
+});
+
+test('r5014662921: a resumed skill activation returns its outcome', async t => {
+  const url = await kognita(t, { decide: () => ({ outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' }) }); const { registry, skill } = payerSkill();
+  const { dispatcher, store, runtime } = system(url, { skillRegistry: registry });
+  const pending = await registry.activate({ ...skill, context: { runId: 'r', agentId: 'parent', useCase: 'research', workloadToken: 'tok', purpose: 'research', scopes: [], entitlements: [] }, allowedTools: ['pay'], dispatcher, checkpointStore: store });
+  const activated = await runtime.resumeSkill(pending.checkpointId, 'proof', { workloadToken: 'tok' });
+  assert.deepEqual([activated.status, activated.outcome, activated.evolveBoundary], ['activated', 'ALLOW', 'Always do']);
+});
+
+test('r5016507446: the decision path accepts only camelCase references and fails closed otherwise', async t => {
+  let decision; const url = await kognita(t, { chat: () => callTool(), decide: () => decision }); let paid = 0;
+  for (decision of [{ outcome: 'HUMAN_APPROVAL', approval_id: '42' }, { outcome: 'ALLOW', evidenceId: undefined, evidence_id: 'e1' }]) {
+    await assert.rejects(system(url, { pay: () => { paid++; } }).runtime.run({ messages: [], model: 'm' }), /Missing Kognita approval ID|decision failed/);
+  }
+  assert.equal(paid, 0);
+});
+
+test('r5016507488, A9: an approval with no resume route is refused before Kognita records it', async () => {
+  let decisions = 0; const counting = { ...adapter, decide: async request => { decisions++; return { ...request, accepted: true }; } };
+  const store = new InMemoryCheckpointStore(); const base = { runId: 'r', agentId: 'parent', approvalId: 'a', decisionId: 'd', evidenceId: 'e', status: 'pending' };
+  await store.save({ ...base, checkpointId: 'tool', toolName: 'pay' });
+  await store.save({ ...base, checkpointId: 'routine', toolName: 'routine.trigger', resumePayload: { kind: 'routine', context: {} } });
+  await store.save({ ...base, checkpointId: 'delegation', kind: 'delegation', toolName: 'agent.delegate' });
+  await store.save({ ...base, checkpointId: 'child', toolName: 'pay', resumePayload: { state: { context: { lineage: {} } } } });
+  const { runtime } = system('http://127.0.0.1:9');
+  for (const [options, ids] of [[{}, ['tool', 'routine', 'delegation', 'child']], [{ runtime }, ['routine', 'delegation', 'child']]]) for (const id of ids) {
+    const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: counting, ...options });
+    await assert.rejects(inbox.decide(id, { decision: 'approve' }, { name: 'Pat' }), error => error.statusCode === 503);
+    assert.equal((await store.get(id)).status, 'pending');
+  }
+  assert.equal(decisions, 0);
+  const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: counting });
+  await inbox.decide('tool', { decision: 'deny' }, { name: 'Pat' });
+  assert.equal((await store.get('tool')).status, 'denied', 'a denial never needs a resume route');
+});
+
+test('r5016507488: an inbox with only a routine runner resumes a tool approval raised inside a routine', async t => {
+  let paid = 0; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url, { pay: () => { paid++; return 'paid'; } }); const registry = new RoutineRegistry();
+  registry.register({ routineId: 'job', purpose: 'research', subject: 's', agentId: 'parent', profileHash: profile.profileHash, maxSteps: 3, model: 'm', trigger: { type: 'event', eventName: 'go', schema: {} } });
+  const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter });
+  const fired = await runner.fire({ routineId: 'job', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, routineRunner: runner, workloadTokenProvider: () => 'tok' });
+  assert.equal((await inbox.decide(fired.checkpointId, { decision: 'approve' }, { name: 'Pat' })).runOutcome, 'resumed'); assert.equal(paid, 1);
+});
+
+test('r5016507504: an approved delegation retry is charged to an active parent', async t => {
+  let chats = 0; const url = await kognita(t, { chat: () => ++chats === 1 ? null : done, decide: body => body.toolName === 'agent.delegate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'del-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const { checkpointId } = await runner.delegate({ parentHandle: handle, child: childOf({ allowedTools: [] }), ...tokens });
+  const input = { checkpointId, approvalId: 'del-ap', approval: 'proof', ...tokens };
+  await assert.rejects(runner.resumeDelegation(input)); assert.equal(handle.remainingSteps, 2);
+  assert.equal((await runner.resumeDelegation(input)).status, 'delegated'); assert.equal(handle.remainingSteps, 4);
+});
+
+for (const parentState of ['active', 'suspended']) test(`r5016507518: a resumed child returns unused steps to ${parentState === 'active' ? 'an active' : 'a suspended'} parent`, async t => {
+  const seen = []; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: `${body.agentId}-ap` } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher } = system(url, { stepCap: 8 }); const runner = new DelegationRunner({ dispatcher, runtime });
+  const complete = runtime.gateway.complete.bind(runtime.gateway); let delegated; let during;
+  runtime.gateway.complete = async (body, context) => {
+    if (context.agentId === 'parent') {
+      const handle = runtime.getActiveRunHandle('parent-run');
+      if (!delegated) { delegated = await runner.delegate({ parentHandle: handle, child: childOf({ maxSteps: 4 }), ...tokens }); if (parentState === 'active') { await finishChild(); during = handle.remainingSteps; } }
+      else seen.push(handle.remainingSteps);
+    }
+    return complete(body, context);
+  };
+  const finishChild = () => runner.resumeChild({ checkpointId: delegated.checkpointId, childWorkloadToken: 'child-token', approvalId: 'child-ap', approval: 'proof' });
+  const suspended = await runtime.run(parentRun);
+  assert.equal(suspended.status, 'suspended');
+  if (parentState === 'active') return assert.equal(during, 5, '8 minus 1 parent step and 2 child steps');
+  await finishChild();
+  await runtime.resumeFromCheckpoint(suspended.checkpoint.checkpointId, 'proof', { workloadToken: 'parent-token' });
+  assert.deepEqual(seen, [4], '8 minus 2 parent steps and 2 child steps');
+});
+
+test('r5017551447, A3: a late denial never refunds another child reservation', async t => {
+  const url = await kognita(t, { decide: body => body.toolName === 'agent.delegate' ? { outcome: 'HUMAN_APPROVAL', approvalId: `ap-${body.arguments.child.model}` } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); const runner = new DelegationRunner({ dispatcher, runtime });
+  const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, delegationRunner: runner });
+  const pending = []; const remaining = []; const complete = runtime.gateway.complete.bind(runtime.gateway);
+  runtime.gateway.complete = async (body, context) => {
+    const handle = runtime.getActiveRunHandle('parent-run'); const model = pending.length ? 'b' : 'a';
+    pending.push(await runner.delegate({ parentHandle: handle, child: childOf({ model }), ...tokens }));
+    if (model === 'b') { remaining.push(handle.remainingSteps); for (const { checkpointId } of pending) { await inbox.decide(checkpointId, { decision: 'deny' }, { name: 'Pat' }); remaining.push(handle.remainingSteps); } }
+    return complete(body, context);
+  };
+  // The second run uses the same run ID and does not own A's reservation.
+  await runtime.run(parentRun); await runtime.run(parentRun);
+  assert.deepEqual(remaining, [2, 2, 5], 'denying A changes nothing, denying B returns its three steps');
+});
+
+test('r5017551447: reservations survive suspension, and a cap lowered on resume absorbs refunds', async () => {
+  const { runtime } = system('http://127.0.0.1:9', { stepCap: 10 }); const state = { model: 'm', messages: [], context: { runId: 'r', agentId: 'parent', useCase: 'research' }, maxSteps: 10, steps: 2, remainingSteps: 8 };
+  runtime.registerRun(state).reserveSteps(3, 'child-a');
+  const { updateReferences: _updateReferences, ...saved } = state; assert.deepEqual([saved.remainingSteps, saved.reservations], [5, { 'child-a': 3 }]);
+  for (const [stepCap, expected] of [[10, 8], [4, 2]]) {
+    const later = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'research', authorityLevel: 'Suggest', stepCap }, gateway: new KognitaGatewayClient({ gatewayUrl: 'http://127.0.0.1:9' }), dispatcher: new GovernedToolDispatcher({ proxyUrl: 'http://127.0.0.1:9' }) }); let remaining;
+    later.tool = async () => { const handle = later.getActiveRunHandle('r'); assert.throws(() => handle.releaseSteps(1, 'child-b'), /step cap/); handle.releaseSteps(3, 'child-a'); remaining = handle.remainingSteps; throw new Error('stop'); };
+    await assert.rejects(later.resume({ state: saved, pending: { ...refs, agentId: 'parent', runId: 'r', toolName: 'x', argumentsHash: argumentsHash({}) }, toolCall: { id: 'c', function: { name: 'x', arguments: '{}' } }, remainingCalls: [] }, refs), /stop/);
+    assert.equal(remaining, expected, `cap ${stepCap} minus the 2 steps already used`);
+  }
+});
+
+test('denying or expiring a child tool approval returns its unused steps to an active parent', async t => {
+  let expiresAt; const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap', expiresAt } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, delegationRunner: runner });
+  const denied = await runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }); assert.equal(handle.remainingSteps, 3);
+  await inbox.decide(denied.checkpointId, { decision: 'deny' }, { name: 'Pat' }); assert.equal(handle.remainingSteps, 5);
+  expiresAt = new Date(Date.now() - 1000).toISOString();
+  await runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }); await inbox.list(); assert.equal(handle.remainingSteps, 4);
+});
+
+test('A10: a delegation approval that cannot be saved releases its reservation', async t => {
+  const url = await kognita(t, { decide: () => ({ outcome: 'HUMAN_APPROVAL', approvalId: 'del-ap' }) });
+  const { runtime, dispatcher, store } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const save = store.save.bind(store); store.save = async () => { throw new Error('disk full'); };
+  await assert.rejects(runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }), /disk full/); assert.equal(handle.remainingSteps, 6);
+  // If the record was written before the error, the approval can still run, so the steps stay reserved.
+  store.save = async record => { await save(record); throw new Error('late failure'); };
+  await assert.rejects(runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }), /late failure/); assert.equal(handle.remainingSteps, 3);
+});
+
+test('r5017551436: a child that fails after its tool settles the reservation', async t => {
+  const url = await kognita(t, { chat: body => usedTool(body) ? null : callTool(), decide: body => body.toolName === 'agent.delegate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'del-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url, { stepCap: 7 }); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const { checkpointId } = await runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }); assert.equal(handle.remainingSteps, 4);
+  await assert.rejects(runner.resumeDelegation({ checkpointId, approvalId: 'del-ap', approval: 'proof', ...tokens }));
+  assert.equal((await store.get(checkpointId)).status, 'resumed'); assert.equal(handle.remainingSteps, 5, '7 minus the two steps the child used');
+});
+
+for (const kind of ['memory', 'file']) for (const parentAlive of [true, false]) test(`r5017551430, A2: a failed child approval save keeps the delegation (${kind} store, parent ${parentAlive ? 'active' : 'ended'})`, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'handoff-')); t.after(() => rm(dir, { recursive: true, force: true })); let paid = 0; let chats = 0;
+  const url = await kognita(t, { chat: body => { chats++; return usedTool(body) ? done : callTool(); }, decide: body => body.approval ? { outcome: 'ALLOW' } : body.toolName === 'agent.delegate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'del-ap' } : { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } });
+  const store = kind === 'file' ? new FileCheckpointStore(join(dir, 'cp.json')) : new InMemoryCheckpointStore();
+  const { runtime, dispatcher } = system(url, { store, pay: () => { paid++; return 'paid'; } }); const runner = new DelegationRunner({ dispatcher, runtime });
+  let checkpointId; const complete = runtime.gateway.complete.bind(runtime.gateway);
+  if (parentAlive) ({ checkpointId } = await runner.delegate({ parentHandle: liveParent(runtime), child: childOf(), ...tokens }));
+  else {
+    runtime.gateway.complete = async (body, context) => { if (context.agentId !== 'parent') return complete(body, context); ({ checkpointId } = await runner.delegate({ parentHandle: runtime.getActiveRunHandle('parent-run'), child: childOf(), ...tokens })); return { ...refs, choices: [{ message: done }] }; };
+    await runtime.run(parentRun);
+  }
+  const input = { checkpointId, approvalId: 'del-ap', approval: 'proof', ...tokens };
+  const fail = async () => { throw new Error('disk full'); };
+  // Fail the write that would store the child's approval, whichever way the source performs it.
+  const locked = store.locked?.bind(store); let armed = true;
+  if (kind === 'file') store.locked = (fn, write) => locked(async items => { const before = Object.keys(items.items).length; const value = await fn(items); if (armed && Object.keys(items.items).length > before) return fail(); return value; }, write);
+  else { const save = store.save.bind(store); store.save = record => armed ? fail() : save(record); }
+  await assert.rejects(runner.resumeDelegation(input), /disk full/);
+  assert.equal((await store.get(checkpointId)).status, 'approved', 'the approved delegation can still continue');
+  armed = false;
+  const resumed = await runner.resumeDelegation(input); assert.equal(resumed.status, 'suspended');
+  assert.equal((await store.get(resumed.checkpointId)).resumePayload.state.maxSteps, parentAlive ? 3 : 2, 'with no parent to charge, the retry gets only the steps left');
+  assert.equal((await store.get(checkpointId)).status, 'resumed'); assert.equal((await store.listPending()).length, 1);
+  assert.equal((await runner.resumeChild({ checkpointId: resumed.checkpointId, childWorkloadToken: 'child-token', approvalId: 'pay-ap', approval: 'proof' })).status, 'finished');
+  assert.equal(paid, 1); assert.ok(chats <= 3 + (parentAlive ? 1 : 0), 'the retry stays inside the approved steps');
+});
+
+test('r5017551430: an approval and its successor change hands in one store write', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'handoff-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const store of [new InMemoryCheckpointStore(), new FileCheckpointStore(join(dir, 'cp.json'))]) {
+    await store.save({ checkpointId: 'old', status: 'pending', approvalId: '1', resumePayload: { a: 1 } });
+    await assert.rejects(store.handoff('old', {}, { checkpointId: 'new', status: 'pending' }), /conflict/);
+    assert.equal(await store.get('new'), null, 'an unclaimed approval cannot be handed over');
+    await store.claimResuming('old');
+    await assert.rejects(store.handoff('old', {}, { status: 'pending' }), /Invalid/);
+    assert.deepEqual([(await store.get('old')).status, (await store.get('old')).resumePayload], ['resuming', { a: 1 }]);
+    await store.handoff('old', { decisionId: 'd' }, { checkpointId: 'new', status: 'pending', approvalId: '2' });
+    assert.deepEqual([(await store.get('old')).status, (await store.get('old')).resumePayload, (await store.get('new')).status], ['resumed', undefined, 'pending']);
+  }
+});
+
+test('r5017551430: a failed nested approval save keeps an approved skill retryable, and a store without handoff still closes first', async t => {
+  let approvals = 0; const url = await kognita(t, { chat: () => callTool(), decide: body => ({ outcome: 'HUMAN_APPROVAL', approvalId: body.toolName === 'pay' ? `pay-${++approvals}` : 'skill-ap' }) });
+  for (const atomic of [true, false]) {
+    const { registry, skill } = payerSkill(); const { runtime, store } = system(url, { skillRegistry: registry });
+    const { checkpointId } = await runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research', skill, profileHash: profile.profileHash });
+    if (!atomic) store.handoff = undefined;
+    const save = store.save.bind(store); store.save = async () => { throw new Error('disk full'); };
+    await assert.rejects(runtime.resumeSkill(checkpointId, 'proof', { workloadToken: 'tok' }), /disk full/);
+    assert.equal((await store.get(checkpointId)).status, atomic ? 'approved' : 'resumed');
+    store.save = save;
+    if (atomic) { assert.equal((await runtime.resumeSkill(checkpointId, 'proof', { workloadToken: 'tok' })).status, 'suspended'); assert.equal((await store.listPending()).length, 1); }
+  }
+});
+
+test('r5017551430: a failed child skill approval save keeps the delegation, and a saved one replaces it', async t => {
+  const url = await kognita(t, { decide: body => ({ outcome: 'HUMAN_APPROVAL', approvalId: body.toolName === 'skill.activate' ? 'skill-ap' : 'del-ap' }) });
+  const { registry, skill } = payerSkill(); const { runtime, dispatcher, store } = system(url, { skillRegistry: registry }); const runner = new DelegationRunner({ dispatcher, runtime });
+  const { checkpointId } = await runner.delegate({ parentHandle: liveParent(runtime), child: childOf({ skill }), ...tokens }); const input = { checkpointId, approvalId: 'del-ap', approval: 'proof', ...tokens };
+  const save = store.save.bind(store); const seen = []; store.save = async () => { throw new Error('disk full'); };
+  await assert.rejects(runner.resumeDelegation(input), /disk full/); assert.equal((await store.get(checkpointId)).status, 'approved');
+  store.save = async record => { seen.push((await store.get(checkpointId)).status); return save(record); };
+  assert.equal((await runner.resumeDelegation(input)).status, 'suspended');
+  assert.deepEqual([seen, (await store.listPending()).map(item => item.toolName)], [['resumed'], ['skill.activate']], 'the two approvals are never live together');
+});
+
+test('r5017551420: expiry callbacks run only after the expiry is durable', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'expiry-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'cp.json'); const store = new FileCheckpointStore(path); const seen = [];
+  for (const id of ['a', 'b']) await store.save({ checkpointId: id, status: 'pending', expiresAt: new Date(0).toISOString() });
+  const locked = store.locked.bind(store); store.locked = (fn, write) => locked(async items => { await fn(items); throw new Error('write failed'); }, write);
+  await assert.rejects(store.listPending({}, record => seen.push(record.checkpointId)), /write failed/); assert.deepEqual(seen, []);
+  store.locked = locked; const statuses = [];
+  // The callback can read the store, so the lock is free and the expiry is visible.
+  await store.listPending({}, record => { seen.push(record.checkpointId); statuses.push(store.get(record.checkpointId)); });
+  assert.deepEqual(seen, ['a', 'b']); assert.deepEqual((await Promise.all(statuses)).map(item => item.status), ['expired', 'expired']);
+  await store.listPending({}, record => seen.push(record.checkpointId)); assert.equal(seen.length, 2);
+});
+
+test('r5016507524: HTTP 404 and releaseRun clear live-run markers', async t => {
+  let status = 200; const url = await kognita(t, { chat: body => (body.messages ?? []).filter(message => message.role === 'tool').length < 2 ? callTool('health') : done, mcp: (body, _req, res, send) => { res.setHeader('Mcp-Session-Id', 's'); send({ jsonrpc: '2.0', id: body.id, result: {} }, status); status = 404; } });
+  const { runtime, dispatcher } = system(url); const client = kognos(url, dispatcher);
+  await runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research' });
+  assert.deepEqual([client.sessions.size, client.liveRuns.size], [0, 0]);
+  client.holdRun('held', 'parent'); client.releaseRun('held'); assert.equal(client.liveRuns.size, 0);
+});
+
+test('A7: sessions from direct calls stay bounded unless they are held', async t => {
+  const url = await kognita(t, { mcp: (body, _req, res, send) => { res.setHeader('Mcp-Session-Id', 's'); send({ jsonrpc: '2.0', id: body.id, result: {} }); } });
+  const client = kognos(url, new GovernedToolDispatcher({ proxyUrl: url })); client.holdRun('run-0', 'parent');
+  for (let i = 0; i < 70; i++) await client.call('health', {}, { ...direct, runId: `run-${i}` });
+  assert.equal(client.sessions.size, 64); assert.equal(client.liveRuns.size, 1); assert.ok([...client.sessions.keys()].some(key => key.includes('"run-0"')));
+});
+
+test('r5016507560: a retryable resume failure keeps the MCP session, and completion releases it', async t => {
+  const sent = []; let outage = false;
+  const url = await kognita(t, { chat: body => { const used = (body.messages ?? []).filter(message => message.role === 'tool').length; return used === 0 ? callTool('health') : used === 1 ? callTool('whoami') : done; }, decide: body => { if (outage) return { decisionId: '' }; return body.toolName === 'whoami' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'ap' } : { outcome: 'ALLOW' }; }, mcp: (body, req, res, send) => { sent.push(req.headers['mcp-session-id']); res.setHeader('Mcp-Session-Id', 'session-1'); send({ jsonrpc: '2.0', id: body.id, result: {} }); } });
+  const { runtime, dispatcher } = system(url); const client = kognos(url, dispatcher);
+  const { checkpoint } = await runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research' });
+  outage = true; await assert.rejects(runtime.resumeFromCheckpoint(checkpoint.checkpointId, 'proof', { workloadToken: 'tok' })); assert.equal(client.sessions.size, 1);
+  outage = false; assert.equal((await runtime.resumeFromCheckpoint(checkpoint.checkpointId, 'proof', { workloadToken: 'tok' })).status, 'finished');
+  assert.deepEqual(sent, [undefined, 'session-1']); assert.equal(client.sessions.size, 0);
+});
+
+test('r5026945709: an overlapping resume with the same run ID cannot remove the payment guard', async t => {
+  let paid = 0; const statuses = []; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'skill.activate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' } : { outcome: 'ALLOW' } });
+  const { registry, skill } = payerSkill(); let first;
+  const { runtime, store } = system(url, { skillRegistry: registry, pay: async () => { paid++; statuses.push((await store.get(first)).status); return 'paid'; } });
+  const input = { messages: [], model: 'm', runId: 'shared', workloadToken: 'tok', purpose: 'research', skill, profileHash: profile.profileHash };
+  first = (await runtime.run(input)).checkpointId; const second = (await runtime.run(input)).checkpointId;
+  const waiting = []; runtime.approvalAdapter = { verify: request => new Promise(resolve => waiting.push(() => resolve({ ...request, approved: true, approver: 'Pat' }))) };
+  const complete = runtime.gateway.complete.bind(runtime.gateway); let releaseModel; const held = new Promise(resolve => { releaseModel = resolve; }); let modelStarted; const started = new Promise(resolve => { modelStarted = resolve; });
+  runtime.gateway.complete = async (...args) => { modelStarted(); await held; return complete(...args); };
+  const a = runtime.resumeSkill(first, 'proof', { workloadToken: 'tok' }); const b = runtime.resumeSkill(second, 'proof', { workloadToken: 'tok' }); const bRejected = assert.rejects(b, /Run already active/);
+  while (waiting.length < 1) await new Promise(resolve => setImmediate(resolve));
+  waiting[0](); await started;
+  for (let i = 0; i < 20 && waiting.length < 2; i++) await new Promise(resolve => setImmediate(resolve));
+  waiting[1]?.(); await bRejected; releaseModel(); await a;
+  assert.deepEqual([paid, statuses], [1, ['resumed']], 'the approval must be closed before the payment');
+  assert.ok(['pending', 'approved'].includes((await store.get(second)).status), 'the refused approval stays usable');
+  assert.equal(runtime.toolGuards.size, 0);
+  // A new run cannot take the run ID while a resume is still being verified.
+  waiting.length = 0; const c = runtime.resumeSkill(second, 'proof', { workloadToken: 'tok' });
+  while (!waiting.length) await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(runtime.run({ messages: [], model: 'm', runId: 'shared' }), /Run already active/);
+  waiting[0](); assert.equal((await c).status, 'finished'); assert.equal(paid, 2);
+});
+
+test('r5026945712: invalid tool arguments do not spend a skill approval', async t => {
+  let bad = true; let paid = 0; const url = await kognita(t, { chat: body => bad ? callTool('pay', '{oops') : usedTool(body) ? done : callTool(), decide: body => body.toolName === 'skill.activate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' } : { outcome: 'ALLOW' } });
+  const { registry, skill } = payerSkill(); const { runtime, store } = system(url, { skillRegistry: registry, stepCap: 2, pay: () => { paid++; return 'paid'; } });
+  const { checkpointId } = await runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research', skill, profileHash: profile.profileHash });
+  await assert.rejects(runtime.resumeSkill(checkpointId, 'proof', { workloadToken: 'tok' }), /step cap/); assert.equal((await store.get(checkpointId)).status, 'approved');
+  bad = false; assert.equal((await runtime.resumeSkill(checkpointId, 'proof', { workloadToken: 'tok' })).status, 'finished'); assert.equal(paid, 1);
+  await assert.rejects(runtime.resumeSkill(checkpointId, 'proof', { workloadToken: 'tok' })); assert.equal(paid, 1);
+});
+
+const minute = { routineId: 'min', purpose: 'research', subject: 's', agentId: 'parent', profileHash: profile.profileHash, maxSteps: 2, model: 'm' };
+function routineSystem(url, trigger, options = {}) {
+  const { runtime, dispatcher, store } = system(url, options); const registry = new RoutineRegistry(); registry.register({ ...minute, trigger });
+  return { runtime, dispatcher, store, registry, runner: extra => new RoutineRunner({ registry: extra?.registry ?? registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter, ...extra }) };
+}
+
+test('sibling of r5026945712: invalid tool arguments do not spend a routine approval', async t => {
+  let bad = true; let paid = 0; const url = await kognita(t, { chat: body => bad ? callTool('pay', '{oops') : usedTool(body) ? done : callTool(), decide: body => body.toolName === 'routine.trigger' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'rap' } : { outcome: 'ALLOW' } });
+  const { runner, store } = routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { pay: () => { paid++; return 'paid'; } });
+  const routines = runner(); const { checkpointId } = await routines.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  const failed = await routines.resumeTrigger(checkpointId, { workloadToken: 'tok', approval: 'proof' });
+  assert.deepEqual([failed.status, failed.retryable, (await store.get(checkpointId)).status], ['failed', true, 'approved']);
+  bad = false; assert.equal((await routines.resumeTrigger(checkpointId, { workloadToken: 'tok', approval: 'proof' })).status, 'fired'); assert.equal(paid, 1);
+});
+
+test('r5025387933: after a restart the latest eligible retry is chosen', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'retry-')); t.after(() => rm(dir, { recursive: true, force: true })); const url = await kognita(t);
+  const { runtime, runner } = routineSystem(url, { type: 'schedule', intervalMs: 60000 }); const outcomes = [false, true, false, true];
+  runtime.run = async () => { if (!outcomes.shift()) throw new Error('outage'); return { status: 'finished' }; };
+  let now; const options = { dedupFilePath: join(dir, 'dedup.json'), now: () => now }; let routines = runner(options);
+  const fire = at => { now = Date.parse(at); return routines.fire({ routineId: 'min', scheduledAt: at, workloadToken: 'tok' }); };
+  assert.equal((await fire('2026-12-22T09:00:55.200Z')).status, 'failed'); assert.equal((await fire('2026-12-22T09:01:54.800Z')).status, 'fired'); assert.equal((await fire('2026-12-22T09:02:54.400Z')).status, 'failed');
+  routines = runner(options); const retried = await fire('2026-12-22T09:02:54.500Z');
+  assert.deepEqual([retried.status, retried.triggerId], ['fired', '2026-12-22T09:03:00.000Z']);
+});
+
+test('A5: a firing does not claim an approval opened for an earlier routine definition', async t => {
+  const url = await kognita(t, { decide: () => ({ outcome: 'HUMAN_APPROVAL', approvalId: 'rap' }) }); const trigger = { type: 'event', eventName: 'go', schema: {} };
+  const { runner } = routineSystem(url, trigger); const changed = new RoutineRegistry(); changed.register({ ...minute, model: 'm2', trigger });
+  const input = { routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' };
+  const first = await runner().fire(input); assert.equal((await runner().fire(input)).status, 'suspended');
+  const second = await runner({ registry: changed }).fire(input);
+  assert.equal(second.status, 'blocked'); assert.match(second.reason, /earlier routine definition/); assert.equal(second.checkpointId, first.checkpointId);
+});
+
+for (const durable of [true, false]) test(`A8: a repeated firing returns the approval that is open now (${durable ? 'with' : 'without'} dedupFilePath)`, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'successor-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const url = await kognita(t, { chat: body => { const used = (body.messages ?? []).filter(message => message.role === 'tool').length; return used < 2 ? callTool('pay', JSON.stringify({ n: used })) : done; }, decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${body.arguments.n}` } : { outcome: 'ALLOW' } });
+  const { runtime, runner } = routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, {}); const routines = runner(durable ? { dedupFilePath: join(dir, 'd.json') } : {});
+  const input = { routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' };
+  const first = await routines.fire(input); assert.equal(first.status, 'suspended');
+  const next = await runtime.resumeFromCheckpoint(first.checkpointId, 'proof', { workloadToken: 'tok' }); assert.equal(next.status, 'suspended');
+  const repeated = await routines.fire(input);
+  assert.deepEqual([repeated.status, repeated.checkpointId, repeated.approvalId], ['suspended', next.checkpoint.checkpointId, 'pay-1']);
+});
+
+test('A6: bearer credentials are masked and ordinary bearer wording is kept', async t => {
+  for (const secret of ['Bearer AbCdEfGhIj', 'Bearer sk-abcdef', 'bearer QWERTYUIOP', 'Bearer abc.defghi', 'Bearer abcdefghijkl']) assert.equal(scrub(secret), 'Bearer [redacted]', secret);
+  for (const prose of ['bearer securities', 'Bearer Instruments', 'bearer shares', 'Bearer responsibilities']) assert.equal(scrub(prose), prose);
+  const url = await kognita(t, { chat: () => callTool('pay', JSON.stringify({ note: 'use Bearer AbCdEfGhIj for bearer securities' })), decide: () => ({ outcome: 'HUMAN_APPROVAL', approvalId: 'ap' }) });
+  const { runtime, store } = system(url); const { checkpoint } = await runtime.run({ messages: [], model: 'm' });
+  assert.deepEqual((await store.get(checkpoint.checkpointId)).redactedArguments, { note: 'use Bearer [redacted] for bearer securities' });
+});
+
+test('A4: a stored checkpoint from before per-run limits resumes under the manifest cap', async t => {
+  let chats = 0; const url = await kognita(t, { chat: () => { chats++; return callTool(); }, decide: body => chats === 1 && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'ap' } : { outcome: 'ALLOW' } });
+  const { runtime, store } = system(url, { stepCap: 3 }); const { checkpoint } = await runtime.run({ messages: [], model: 'm' }); const id = checkpoint.checkpointId; const { state } = store.items[id].resumePayload;
+  const full = structuredClone(state); for (const key of ['maxSteps', 'remainingSteps', 'allowedTools', 'reservations', 'stepDeficit']) delete state[key];
+  // A Step 5 checkpoint that has lost only its cap is still refused.
+  store.items.edited = structuredClone({ ...store.items[id], checkpointId: 'edited', resumePayload: { ...store.items[id].resumePayload, checkpointId: 'edited', state: { ...full, maxSteps: undefined } } });
+  await assert.rejects(runtime.resumeFromCheckpoint('edited', 'proof'), /Invalid checkpoint step cap/);
+  await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof'), /Run step cap exceeded/); assert.equal(chats, 3); assert.equal((await store.get(id)).status, 'resumed');
+});

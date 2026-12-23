@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { argumentsHash } from './dispatcher.js';
 import { decide, freeze, required, strings, subset, token } from './step5-common.js';
 import { rejectCredentials } from './common.js';
+import { outcomeToBoundary } from './evolve.js';
 
 export function computeSkillHash(manifest) { const { sha256, ...content } = manifest; return argumentsHash(content); }
 function validate(manifest) {
@@ -50,7 +51,7 @@ export class SkillRegistry {
     if (verified.approved !== true || typeof verified.approver !== 'string' || !verified.approver.trim()) throw new Error('Kognita did not verify the approval');
     await checkpointStore.claimResuming(checkpointId);
     if (complete) await checkpointStore.markResumed(checkpointId, { decisionId: record.decisionId, evidenceId: record.evidenceId });
-    return { status: 'activated', skill, decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, evolveBoundary: record.evolveBoundary };
+    return { status: 'activated', skill, decisionId: record.decisionId, evidenceId: record.evidenceId, citations: record.citations, outcome: 'ALLOW', evolveBoundary: outcomeToBoundary('ALLOW') };
   }
 
 }

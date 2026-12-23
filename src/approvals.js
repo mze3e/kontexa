@@ -50,9 +50,36 @@ export class GatewayApprovalAdapter {
     return result;
   }
 }
+function isDelegation(record) { return record?.kind === 'delegation' || record?.resumePayload?.kind === 'delegation' || record?.toolName === 'agent.delegate'; }
+function recordLineage(record) { return record?.resumePayload?.context?.lineage ?? record?.resumePayload?.state?.context?.lineage; }
 export class ApprovalInbox {
-  constructor({ checkpointStore, gateway, approvalAdapter, resume, runtime, workloadTokenProvider, routineRunner, delegationRunner }) { if (!checkpointStore || (!gateway && !approvalAdapter)) throw new TypeError('Checkpoint store and approval adapter required'); this.checkpointStore = checkpointStore; this.approvalAdapter = approvalAdapter ?? new GatewayApprovalAdapter(gateway); this.workloadTokenProvider = workloadTokenProvider; this.routineRunner = routineRunner; this.delegationRunner = delegationRunner; this.runtime = runtime ?? routineRunner?.runtime ?? delegationRunner?.runtime; this.resume = resume ?? (async (id, proof) => { const record = await checkpointStore.get(id); const provided = await workloadTokenProvider?.(id); const workloadToken = typeof provided === 'string' ? provided : provided?.workloadToken; const childWorkloadToken = typeof provided === 'object' && provided ? provided.childWorkloadToken : undefined; if (record?.resumePayload?.kind === 'routine' || record?.toolName === 'routine.trigger') { if (!routineRunner) throw new Error('Routine runner required'); return routineRunner.resumeTrigger(id, { workloadToken, approval: proof }); } if (record?.kind === 'delegation' || record?.resumePayload?.kind === 'delegation' || record?.toolName === 'agent.delegate') { if (!delegationRunner) throw new Error('Delegation runner required'); return delegationRunner.resumeDelegation({ checkpointId: id, approvalId: record.approvalId, workloadToken, childWorkloadToken, approval: proof }); } const lineage = record?.resumePayload?.context?.lineage ?? record?.resumePayload?.state?.context?.lineage; if (lineage) { if (!delegationRunner) throw new Error('Delegation runner required'); if (!childWorkloadToken || childWorkloadToken === workloadToken) throw new Error('Distinct child workload token required'); return delegationRunner.resumeChild({ checkpointId: id, childWorkloadToken, approvalId: record.approvalId, approval: proof }); } if (!runtime) throw new Error('Server-side resume is not configured'); return runtime.resumeFromCheckpoint(id, proof, { workloadToken }); }); }
-  releaseClosed(record) { if (record.kind === 'delegation' || record.toolName === 'agent.delegate') this.delegationRunner?.releaseReservation(record); else this.runtime?.dispatcher.releaseRun?.(record.runId); }
+  constructor({ checkpointStore, gateway, approvalAdapter, resume, runtime, workloadTokenProvider, routineRunner, delegationRunner }) {
+    if (!checkpointStore || (!gateway && !approvalAdapter)) throw new TypeError('Checkpoint store and approval adapter required');
+    Object.assign(this, { checkpointStore, approvalAdapter: approvalAdapter ?? new GatewayApprovalAdapter(gateway), workloadTokenProvider, routineRunner, delegationRunner, runtime: runtime ?? routineRunner?.runtime ?? delegationRunner?.runtime });
+    this.customResume = typeof resume === 'function';
+    this.resume = resume ?? (this.runtime ? (id, proof) => this.#resumeRecord(id, proof) : undefined);
+  }
+  // Returns the missing piece of the resume route, so an approval is refused before it is recorded.
+  #missingRoute(record) {
+    if (record?.resumePayload?.kind === 'routine' || record?.toolName === 'routine.trigger') return this.routineRunner ? null : 'Routine runner required';
+    if (isDelegation(record) || recordLineage(record)) return this.delegationRunner ? null : 'Delegation runner required';
+    return this.runtime ? null : 'Server-side resume is not configured';
+  }
+  async #resumeRecord(id, proof) {
+    const record = await this.checkpointStore.get(id);
+    const missing = this.#missingRoute(record); if (missing) throw new Error(missing);
+    const provided = await this.workloadTokenProvider?.(id);
+    const workloadToken = typeof provided === 'string' ? provided : provided?.workloadToken;
+    const childWorkloadToken = typeof provided === 'object' && provided ? provided.childWorkloadToken : undefined;
+    if (record?.resumePayload?.kind === 'routine' || record?.toolName === 'routine.trigger') return this.routineRunner.resumeTrigger(id, { workloadToken, approval: proof });
+    if (isDelegation(record)) return this.delegationRunner.resumeDelegation({ checkpointId: id, approvalId: record.approvalId, workloadToken, childWorkloadToken, approval: proof });
+    if (recordLineage(record)) {
+      if (!childWorkloadToken || childWorkloadToken === workloadToken) throw new Error('Distinct child workload token required');
+      return this.delegationRunner.resumeChild({ checkpointId: id, childWorkloadToken, approvalId: record.approvalId, approval: proof });
+    }
+    return this.runtime.resumeFromCheckpoint(id, proof, { workloadToken });
+  }
+  releaseClosed(record) { this.delegationRunner?.releaseReservation(record); if (!isDelegation(record)) this.runtime?.dispatcher.releaseRun?.(record.runId); }
   async list(filter) { return (await this.checkpointStore.listPending(filter, record => this.releaseClosed(record))).map(ApprovalCard); }
   async get(id) { let record = await this.checkpointStore.get(id); if (record && ['pending', 'approved'].includes(record.status) && record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { await this.checkpointStore.markClosed(id, 'expired', {}); this.releaseClosed(record); record = await this.checkpointStore.get(id); } return record ? ApprovalCard(record) : null; }
   async decide(id, decision, identity) {
@@ -62,7 +89,8 @@ export class ApprovalInbox {
     if (!record) { const error = new Error('Checkpoint not found'); error.statusCode = 404; throw error; }
     if (record.status !== 'pending' && !(record.status === 'approved' && decision.decision === 'approve')) { const error = new Error('Checkpoint is not pending'); error.statusCode = 409; throw error; }
     if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { await this.checkpointStore.markClosed(id, 'expired', {}); this.releaseClosed(record); throw new Error('Checkpoint expired'); }
-    if (decision.decision === 'approve' && typeof this.resume !== 'function') { const error = new Error('Server-side resume is not configured'); error.statusCode = 503; throw error; }
+    const missing = decision.decision !== 'approve' ? null : typeof this.resume !== 'function' ? 'Server-side resume is not configured' : this.customResume ? null : this.#missingRoute(record);
+    if (missing) { const error = new Error(missing); error.statusCode = 503; throw error; }
     const context = record.resumePayload?.state?.context ?? record.resumePayload?.context ?? { agentId: record.agentId, runId: record.runId, sessionId: record.sessionId };
     const result = record.status === 'approved' ? record.resolution : await this.approvalAdapter.decide({ approvalId: record.approvalId, decision: decision.decision, approver: identity.name, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: record.argumentsHash ?? record.resumePayload?.pending?.argumentsHash }, context, identity.credential);
     if (decision.decision === 'deny') { await this.checkpointStore.markClosed(id, 'denied', { decisionId: result.decisionId, evidenceId: result.evidenceId }); this.releaseClosed(record); }

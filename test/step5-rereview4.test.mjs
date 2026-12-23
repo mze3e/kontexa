@@ -314,9 +314,10 @@ test('lost skill approval ignores tool events from another run', async t => {
   const skillComplete = runtime.gateway.complete.bind(runtime.gateway);
   runtime.gateway.complete = async (...args) => { releaseSkill(); await new Promise(resolve => setTimeout(resolve, 30)); return skillComplete(...args); };
   const resume = runtime.resumeFromCheckpoint(suspended.checkpointId ?? suspended.checkpoint?.checkpointId, 'proof', { workloadToken: 'tok' });
+  const rejected = assert.rejects(resume);
   await skillWaiting;
   await other.run({ messages: [], model: 'm', runId: 'other-run', workloadToken: 'tok', purpose: 'research', profileHash: profile.profileHash }).catch(() => {});
-  await assert.rejects(resume);
+  await rejected;
   const id = suspended.checkpointId ?? suspended.checkpoint?.checkpointId;
   assert.equal((await store.get(id))?.status, 'approved');
 });

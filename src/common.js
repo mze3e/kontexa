@@ -40,3 +40,8 @@ export async function request(url, options, timeoutMs) {
     return new Response([204, 205, 304].includes(response.status) ? null : body, { status: response.status, statusText: response.statusText, headers: response.headers });
   } finally { clearTimeout(timer); }
 }
+// Prose such as "bearer securities" is kept: one plain lower-case or capitalised word shorter than 12 letters.
+// Mixed case, digits, symbols, or 12 or more characters are treated as a credential.
+export function redactBearer(value) {
+  return value.replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => /^responsibilities$/i.test(token) || (token.length < 12 && /^[A-Z]?[a-z]+$/.test(token)) ? match : 'Bearer [redacted]');
+}

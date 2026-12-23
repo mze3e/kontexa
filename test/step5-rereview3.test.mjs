@@ -237,12 +237,14 @@ test('new defect 7: a finished claim is not reopened and a crashed payment is no
 });
 
 test('remaining rereview3 defects: tokens, permissions, sessions, and child skill authority', async t => {
+  let decisions = 0; let attempts = 0;
   assert.equal(scrub('Bearer abcdefghijklmno'), 'Bearer [redacted]');
   assert.equal(scrub('Bearer Responsibilities'), 'Bearer Responsibilities');
   const url = await listen(t, async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw || '{}');
     if (req.url === '/mcp') { res.setHeader('Mcp-Session-Id', 'kept'); return res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { content: 3 } } })); }
+    if (body.toolName === 'agent.delegate') decisions++;
     return res.end(JSON.stringify({ ...refs, outcome: 'ALLOW' }));
   });
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
@@ -263,15 +265,15 @@ test('remaining rereview3 defects: tokens, permissions, sessions, and child skil
   const runner = new DelegationRunner({ dispatcher, runtime });
   const authority = { purpose: 'research', subject: 's', allowedTools: [], scopes: [], entitlements: [], permissions: [], sandboxProfile: profile, profileHash: profile.profileHash, useCase: 'research' };
   const parent = { ...authority, agentId: 'parent', runId: 'scope-run', sessionId: 's', decisionId: 'd', evidenceId: 'e' };
-  let decisions = 0;
   const original = runtime.gateway.complete;
   runtime.gateway.complete = async (body, context) => {
     if (context.runId !== parent.runId) return original.call(runtime.gateway, body, context);
     await assert.rejects(runner.delegate({ parentHandle: runtime.getActiveRunHandle(parent.runId), child: { ...authority, agentId: 'child', maxSteps: 1, messages: [], model: 'm', skill: { name: 'sample', version: '1.0.0', sha256 } }, workloadToken: 'parent-token', childWorkloadToken: 'child-token' }), /scopes/);
-    decisions = 0;
+    attempts++;
     return { ...refs, choices: [{ message: { role: 'assistant', content: 'done' } }] };
   };
   await runtime.run({ ...parent, messages: [], model: 'm', workloadToken: 'parent-token' });
+  assert.equal(attempts, 1);
   assert.equal(decisions, 0);
 });
 

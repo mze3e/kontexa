@@ -1,21 +1,23 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { rejectCredentials, references } from './common.js';
+import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, GovernedToolDispatcher } from './dispatcher.js';
 import { KognitaGatewayClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
 import { SkillRegistry } from './skills.js';
+import { approvalCloser } from './checkpoints.js';
 import { scrub, freeze } from './step5-common.js';
 const durableResume = Symbol('durableResume');
 const activatedSkill = Symbol('activatedSkill');
 const activeRuns = new WeakMap();
+const reservedRuns = new WeakMap();
 export class GovernedRuntime {
   constructor(config) {
     rejectCredentials(Object.fromEntries(Object.entries(config ?? {}).filter(([key]) => !['gateway', 'dispatcher', 'events', 'hooks', 'checkpointStore', 'approvalAdapter'].includes(key))));
     validateManifest(config?.manifest);
     if (!(config.gateway instanceof KognitaGatewayClient) || !(config.dispatcher instanceof GovernedToolDispatcher)) throw new TypeError('Kognita gateway and dispatcher are required');
-    activeRuns.set(this, new Map());
+    activeRuns.set(this, new Map()); reservedRuns.set(this, new Set());
     this.skillRegistry = config.skillRegistry; this.manifest = { ...config.manifest }; this.gateway = config.gateway; this.dispatcher = config.dispatcher;
     this.checkpointStore = config.checkpointStore; this.approvalAdapter = config.approvalAdapter ?? new GatewayApprovalAdapter(this.gateway);
     this.events = config.events ?? new EventStream();
@@ -29,13 +31,15 @@ export class GovernedRuntime {
   }
   async #executeRun({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } = {}, resumedActivation) {
     if (!Array.isArray(messages) || typeof model !== 'string' || !model) throw new TypeError('Messages and model are required');
+    if (!resumedActivation && reservedRuns.get(this).has(runId)) throw new Error('Run already active');
     if (maxSteps !== undefined && (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > this.manifest.stepCap)) throw new TypeError('Invalid run step cap');
     if (allowedTools !== undefined && (!Array.isArray(allowedTools) || allowedTools.some(x => typeof x !== 'string'))) throw new TypeError('Invalid allowed tools');
     let activeSkill;
     if (skill) {
       if (!(this.skillRegistry instanceof SkillRegistry)) throw new Error('Skill registry required');
       if (typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256)) throw new Error('Skill hash required');
-      const activated = resumedActivation?.status === 'activated' ? resumedActivation : await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, workloadToken, purpose, subject, location, principalId, scopes: scopes ?? [], entitlements: entitlements ?? [], ...(lineage ? { lineage } : {}) }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher, checkpointStore: this.checkpointStore, continuation: { messages, model, tools, sessionId, runId, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } });
+      const handoff = this.suspensionGuards?.get(runId); // a parent approval hands over to this skill approval in one write
+      const activated = resumedActivation?.status === 'activated' ? resumedActivation : await this.skillRegistry.activate({ name: skill.name, version: skill.version, sha256: skill.sha256, context: { runId, sessionId, agentId: this.manifest.agentId, useCase: this.manifest.useCase, workloadToken, purpose, subject, location, principalId, scopes: scopes ?? [], entitlements: entitlements ?? [], ...(lineage ? { lineage } : {}) }, allowedTools: allowedTools ?? [...this.dispatcher.handlers.keys()], dispatcher: this.dispatcher, checkpointStore: handoff && this.checkpointStore ? { save: handoff } : this.checkpointStore, continuation: { messages, model, tools, sessionId, runId, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } });
       if (activated.status === 'suspended') return activated;
       if (activated.status !== 'activated') throw new Error('Skill activation not allowed');
       activeSkill = { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256, instructions: activated.skill.instructions, decisionId: activated.decisionId, evidenceId: activated.evidenceId, citations: activated.citations };
@@ -59,28 +63,39 @@ export class GovernedRuntime {
     if (runs.has(id)) throw new Error('Run already active');
     let remaining = Number.isSafeInteger(state.remainingSteps) ? state.remainingSteps : Math.max(0, state.maxSteps - state.steps);
     state.remainingSteps = remaining;
-    let reserved = 0;
+    // Reservations are keyed by child run and saved with the state, so each child settles only its own steps,
+    // also after this run suspends and resumes. A cap lowered on resume absorbs refunds before they are credited.
+    const reservations = new Map(Object.entries(state.reservations ?? {}).filter(([, count]) => Number.isSafeInteger(count) && count > 0));
+    let deficit = Number.isSafeInteger(state.stepDeficit) ? Math.max(0, state.stepDeficit) : 0;
+    const save = () => { state.remainingSteps = remaining; state.reservations = Object.fromEntries(reservations); state.stepDeficit = deficit; };
+    const spend = (key, count, refund) => {
+      const left = (reservations.get(key) ?? 0) - count; if (left > 0) reservations.set(key, left); else reservations.delete(key);
+      if (refund) { const absorbed = Math.min(deficit, count); deficit -= absorbed; remaining = Math.min(state.maxSteps, remaining + count - absorbed); }
+      save();
+    };
+    for (const [key, count] of [...reservations]) { const left = this.settledReservations?.get(key); if (left !== undefined) { const refund = Math.min(left, count); if (count > refund) spend(key, count - refund, false); if (refund) spend(key, refund, true); } }
+    save();
     let credential = state.context.workloadToken;
     const { workloadToken: _workloadToken, ...publicContext } = state.context;
     const snapshot = freeze(structuredClone({ ...publicContext, allowedTools: state.allowedTools, sandboxProfile: extra.sandboxProfile ?? state.sandboxProfile, ...extra }));
     let decisionId = extra.decisionId ?? state.context.decisionId, evidenceId = extra.evidenceId ?? state.context.evidenceId;
-    let unused = 0;
     const handle = { ...snapshot, get decisionId() { return decisionId; }, get evidenceId() { return evidenceId; }, get remainingSteps() { return remaining; }, consumeStep() {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
       if (remaining < 1) throw new Error('Run step cap exceeded');
-      remaining -= 1; state.remainingSteps = remaining;
-    }, reserveSteps(count) {
+      remaining -= 1; save();
+    }, reservedSteps(childRunId = '') { return reservations.get(childRunId) ?? 0;
+    }, reserveSteps(count, childRunId = '') {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
       if (!Number.isSafeInteger(count) || count < 1 || remaining < count) throw new Error('Child step cap exceeded');
-      remaining -= count; reserved += count; unused += count; state.remainingSteps = remaining;
-    }, noteReservedUse(count) {
+      remaining -= count; reservations.set(childRunId, (reservations.get(childRunId) ?? 0) + count); save();
+    }, noteReservedUse(count, childRunId = '') {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
-      if (!Number.isSafeInteger(count) || count < 0 || count > unused) throw new Error('Child step cap exceeded');
-      unused -= count;
-    }, releaseSteps(count) {
+      if (!Number.isSafeInteger(count) || count < 0 || count > (reservations.get(childRunId) ?? 0)) throw new Error('Child step cap exceeded');
+      spend(childRunId, count, false);
+    }, releaseSteps(count, childRunId = '') {
       if (runs.get(id) !== handle) throw new Error('Run handle is not active');
-      if (!Number.isSafeInteger(count) || count < 1 || count > unused) throw new Error('Child step cap exceeded');
-      unused -= count; reserved -= count; remaining = Math.min(state.maxSteps, remaining + count); state.remainingSteps = remaining;
+      if (!Number.isSafeInteger(count) || count < 1 || count > (reservations.get(childRunId) ?? 0)) throw new Error('Child step cap exceeded');
+      spend(childRunId, count, true);
     }, clearCredential() { credential = undefined; } };
     Object.defineProperty(handle, 'workloadToken', { get() { return credential; }, enumerable: false });
     Object.freeze(handle);
@@ -99,30 +114,34 @@ export class GovernedRuntime {
       throw new Error('Checkpoint expired');
     }
     const continuation = record?.resumePayload?.continuation;
-    if (continuation && this.getActiveRunHandle(continuation.runId)) throw new Error('Run already active');
-    const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
-    if (!continuation) return activated;
-    let toolRan = false; let closed = false;
-    const runId = continuation.runId;
-    // Close the approval before the first tool or nested approval, so a crash or a failed write
-    // cannot leave a checkpoint that recovers and runs the same tool again.
-    const close = async () => { if (closed) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId }); closed = true; };
-    this.toolGuards ??= new Map(); this.toolGuards.set(runId, close);
-    this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, close);
-    const unsubscribe = this.events.subscribe(item => { if (item?.runId === runId && item?.type === 'TOOL_CALL_END') toolRan = true; });
+    const runId = continuation?.runId; const reserved = reservedRuns.get(this);
+    // Hold the run ID before the first await, so an overlapping resume cannot replace or remove this run's guards.
+    if (continuation && (this.getActiveRunHandle(runId) || reserved.has(runId))) throw new Error('Run already active');
+    if (continuation) reserved.add(runId);
+    let close;
     try {
+      const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
+      if (!continuation) return activated;
+      // Close the approval before the first tool or nested approval, so a crash or a failed write
+      // cannot leave a checkpoint that recovers and runs the same tool again.
+      close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId });
+      this.toolGuards ??= new Map(); this.toolGuards.set(runId, close);
+      this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, close);
       const result = await this.#executeRun({ ...continuation, workloadToken: options.workloadToken, skill: { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 } }, activated);
       await close();
       return result;
     } catch (error) {
-      if (toolRan) {
-        try { await close(); } catch { /* a tool already ran; do not reopen the approval */ }
-      } else if (!closed) {
+      // No handler runs before close succeeds, so an open claim here is safe to retry.
+      if (close && !close.isClosed()) {
         const current = await this.checkpointStore.get(checkpointId);
         if (current?.status === 'resuming') await this.checkpointStore.releaseResuming(checkpointId);
       }
       throw error;
-    } finally { unsubscribe(); if (this.toolGuards.get(runId) === close) this.toolGuards.delete(runId); if (this.suspensionGuards.get(runId) === close) this.suspensionGuards.delete(runId); }
+    } finally {
+      if (continuation) reserved.delete(runId);
+      if (close && this.toolGuards.get(runId) === close) this.toolGuards.delete(runId);
+      if (close && this.suspensionGuards.get(runId) === close) this.suspensionGuards.delete(runId);
+    }
   }
   async resumeFromCheckpoint(checkpointId, approvalTokenOrVerification, options = {}) {
     if (!this.checkpointStore) throw new Error('Checkpoint store is required');
@@ -144,7 +163,7 @@ export class GovernedRuntime {
     if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
     let started = false; let completed = false;
     try {
-      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, workloadToken: options.workloadToken, beforeHandler: async () => { await this.checkpointStore.claimResuming(checkpointId); started = true; }, afterHandler: async () => { if (!started) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId }); completed = true; } });
+      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, workloadToken: options.workloadToken, beforeHandler: async () => { await this.checkpointStore.claimResuming(checkpointId); started = true; }, afterHandler: async () => { if (!started) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId }); completed = true; }, retryable: async () => !started && ['pending', 'approved'].includes((await this.checkpointStore.get(checkpointId))?.status) });
       if (started && !completed) {
         await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });
         completed = true;
@@ -165,9 +184,12 @@ export class GovernedRuntime {
     if (state.context.agentId !== this.manifest.agentId || state.context.useCase !== this.manifest.useCase || pending.agentId !== state.context.agentId || pending.runId !== state.context.runId || pending.toolName !== toolCall?.function?.name || pending.argumentsHash !== argumentsHash(resumedArgs) || !Number.isSafeInteger(state.steps) || state.steps < 1 || state.steps > this.manifest.stepCap || !Array.isArray(remainingCalls)) throw new Error('Checkpoint does not match run');
     if (pending.profileHash !== this.dispatcher.handlers.get(pending.toolName)?.profileHash) throw new Error('Checkpoint environment profile mismatch');
     checkResumeOptions(options, state.context);
+    // A stored checkpoint from before per-run limits has none of these fields; it ran under the manifest cap.
+    if (options[durableResume] && ['maxSteps', 'remainingSteps', 'allowedTools', 'reservations'].every(key => state[key] === undefined)) state.maxSteps = this.manifest.stepCap;
     if (!Number.isSafeInteger(state.maxSteps) || state.maxSteps < 1) throw new Error('Invalid checkpoint step cap');
     const spent = Math.max(state.steps, Number.isSafeInteger(state.remainingSteps) ? Math.max(0, state.maxSteps - state.remainingSteps) : state.steps);
     state.maxSteps = Math.min(state.maxSteps, this.manifest.stepCap);
+    state.stepDeficit = (Number.isSafeInteger(state.stepDeficit) ? Math.max(0, state.stepDeficit) : 0) + Math.max(0, spent - state.maxSteps);
     state.remainingSteps = Math.max(0, state.maxSteps - spent);
     if (options.workloadToken) state.context.workloadToken = options.workloadToken;
     this.registerRun(state, { sandboxProfile: state.sandboxProfile, decisionId: pending.decisionId, evidenceId: pending.evidenceId, delegationDepth: state.context.lineage?.delegationDepth ?? state.delegationDepth, rootRunId: state.context.rootRunId });
@@ -182,10 +204,10 @@ export class GovernedRuntime {
         if (next.status === 'suspended') { const suspended = await this.suspend(state, remainingCalls[i], remainingCalls.slice(i + 1), next); this.suspendedRuns ??= new Set(); this.suspendedRuns.add(state.context.runId); return suspended; }
       }
       return await this.loop(state);
-    } catch (error) { this.emit('RUN_ERROR', { runId: state.context.runId, message: error.message, ...errorRefs(error) }); throw error; } finally { this.#finishRun(state, state.context.runId); }
+    } catch (error) { if (await options.retryable?.().catch(() => false)) (this.suspendedRuns ??= new Set()).add(state.context.runId); this.emit('RUN_ERROR', { runId: state.context.runId, message: error.message, ...errorRefs(error) }); throw error; } finally { this.#finishRun(state, state.context.runId); }
   }
   async suspend(state, toolCall, remainingCalls, result) {
-    await this.suspensionGuards?.get(state.context.runId)?.();
+    const guard = this.suspensionGuards?.get(state.context.runId);
     const { updateReferences: _updateReferences, ...serializableState } = state;
     const savedState = structuredClone(serializableState); delete savedState.context.workloadToken;
     const normalizedArgs = boundArguments(this.dispatcher, toolCall.function.name, JSON.parse(toolCall.function.arguments), state.context);
@@ -196,8 +218,8 @@ export class GovernedRuntime {
       const createdAt = new Date().toISOString();
       const record = { checkpointId: randomUUID(), runId: state.context.runId, sessionId: state.context.sessionId, agentId: state.context.agentId, approvalId: result.checkpoint.approvalId, decisionId: result.decisionId, evidenceId: result.evidenceId, toolName: savedCall.function.name, toolArgs: normalizedArgs, redactedArguments: approvalArguments(savedCall.function.name, normalizedArgs, state.context.workloadToken), profileHash: result.checkpoint.profileHash, argumentsHash: result.checkpoint.argumentsHash, citations: result.citations, evolveLevel: this.manifest.authorityLevel, evolveWording: result.evolveBoundary, status: 'pending', createdAt, expiresAt: result.checkpoint.expiresAt ?? null, updatedAt: createdAt, resumePayload: checkpoint };
       checkpoint.checkpointId = record.checkpointId;
-      await this.checkpointStore.save(record);
-    }
+      if (guard) await guard(record); else await this.checkpointStore.save(record);
+    } else await guard?.();
     const refs = eventRefs(result);
     const eventCheckpoint = this.checkpointStore ? { checkpointId: checkpoint.checkpointId } : {};
     this.emit('APPROVAL_REQUIRED', { runId: state.context.runId, ...eventCheckpoint, approvalId: result.checkpoint.approvalId, argumentsHash: result.checkpoint.argumentsHash, ...refs });
@@ -275,10 +297,10 @@ function checkResumeOptions(options, context) { for (const key of ['purpose', 's
 
 function approvalArguments(tool, args, workloadToken) {
   const sensitive = /secret|token|password|authorization|cookie|api.?key|private.?key|credential/i;
-  const clean = value => value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => /^(responsibilities|bonds)$/i.test(token) || (token.length < 12 && !/\d/.test(token)) ? match : 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
+  const clean = value => redactBearer(value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]')).replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
   const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,safe(v,k)])); return typeof value === 'string' ? clean(value) : value; };
   if (tool === 'propose') { const payload = JSON.stringify(safe(args.payload)); return { kind: args.kind, payloadBytes: Buffer.byteLength(JSON.stringify(args.payload)), payloadPreview: payload.slice(0, 8192), truncated: payload.length > 8192 }; }
-  if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]').replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => /^(responsibilities|bonds)$/i.test(token) || (token.length < 12 && !/\d/.test(token)) ? match : 'Bearer [redacted]').replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
+  if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = redactBearer(content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]')).replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
   if (tool === 'shell_execute' || tool === 'shell_exec') { const { secrets, ...rest } = args; return { ...safe(rest), ...(secrets ? { secrets: Object.fromEntries(Object.entries(secrets).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   if (tool === 'browser_fetch') { const { headers, secretHeaders, ...rest } = args; return { ...safe(rest), ...(headers ? { headerNames: Object.keys(headers) } : {}), ...(secretHeaders ? { secretHeaders: Object.fromEntries(Object.entries(secretHeaders).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   return safe(args);
