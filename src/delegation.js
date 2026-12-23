@@ -7,7 +7,7 @@ import { decide, freeze, required, scrub, subset, token } from './step5-common.j
 import { approvalCloser } from './checkpoints.js';
 import { outcomeToBoundary } from './evolve.js';
 export class DelegationRunner {
-  constructor({ dispatcher, runtime, checkpointStore, approvalAdapter, maxDelegationDepth = 2, hardStepCeiling = 100 }) { if (!(dispatcher instanceof GovernedToolDispatcher) || !(runtime instanceof GovernedRuntime) || !Number.isSafeInteger(maxDelegationDepth) || maxDelegationDepth < 1 || !Number.isSafeInteger(hardStepCeiling) || hardStepCeiling < 1) throw new TypeError('Invalid delegation configuration'); Object.assign(this, { dispatcher, runtime, checkpointStore: checkpointStore ?? runtime.checkpointStore, approvalAdapter: approvalAdapter ?? runtime.approvalAdapter, maxDelegationDepth, hardStepCeiling, runtimes: [runtime] }); runtime.settledReservations ??= new Map(); runtime.resumingChildren ??= new Set(); }
+  constructor({ dispatcher, runtime, checkpointStore, approvalAdapter, maxDelegationDepth = 2, hardStepCeiling = 100 }) { if (!(dispatcher instanceof GovernedToolDispatcher) || !(runtime instanceof GovernedRuntime) || !Number.isSafeInteger(maxDelegationDepth) || maxDelegationDepth < 1 || !Number.isSafeInteger(hardStepCeiling) || hardStepCeiling < 1) throw new TypeError('Invalid delegation configuration'); Object.assign(this, { dispatcher, runtime, checkpointStore: checkpointStore ?? runtime.checkpointStore, approvalAdapter: approvalAdapter ?? runtime.approvalAdapter, maxDelegationDepth, hardStepCeiling, runtimes: [runtime] }); runtime.settledReservations ??= new Map(); runtime.resumingChildren ??= new Map(); }
   getActiveRunHandle(runId) { for (const runtime of this.runtimes) { const handle = runtime.getActiveRunHandle(runId); if (handle) return handle; } }
   ownerRuntime(handle) { return this.runtimes.find(runtime => runtime.getActiveRunHandle(handle.runId) === handle); }
   async delegate({ parentHandle, parent: suppliedParent, child, workloadToken, tokenExpiresAt, childWorkloadToken, childTokenExpiresAt }) {
@@ -132,17 +132,19 @@ export class DelegationRunner {
     // budget, so a delegation charged to it would be missing from the run that continues.
     const resuming = this.runtime.resumingChildren; const childRunId = record?.runId;
     if (childRunId && resuming.has(childRunId)) throw new Error('Run already active');
-    if (childRunId) resuming.add(childRunId);
-    try { return await this.#resumeChildRecord(record, { checkpointId, childWorkloadToken, approvalId, approval }); }
-    finally { if (childRunId) resuming.delete(childRunId); }
+    const own = Symbol('hold'); if (childRunId) resuming.set(childRunId, own);
+    // Released early when the child has saved its next approval, which may be used while this resume is still returning.
+    const releaseHold = () => { if (resuming.get(childRunId) === own) resuming.delete(childRunId); };
+    try { return await this.#resumeChildRecord(record, { checkpointId, childWorkloadToken, approvalId, approval, releaseHold }); } finally { releaseHold(); }
   }
-  async #resumeChildRecord(record, { checkpointId, childWorkloadToken, approvalId, approval }) {
+  async #resumeChildRecord(record, { checkpointId, childWorkloadToken, approvalId, approval, releaseHold }) {
     if (record?.resumePayload?.kind === 'skill' || record?.toolName === 'skill.activate') {
       const continuation = record.resumePayload?.continuation; const context = record.resumePayload?.context;
       if (!context?.lineage || !this.#ownsLineage(context.lineage) || !continuation?.sandboxProfile || !Array.isArray(continuation.allowedTools)) throw new Error('Invalid child checkpoint');
       if (!approvalId || String(approvalId) !== String(record.approvalId)) throw new Error('Approval ID mismatch');
       validateProfile(continuation.sandboxProfile, continuation.profileHash);
       const runtime = this.childRuntime({ agentId: record.agentId, maxSteps: continuation.maxSteps ?? this.runtime.manifest.stepCap, allowedTools: continuation.allowedTools, sandboxProfile: continuation.sandboxProfile, profileHash: continuation.profileHash });
+      runtime.releaseHold = releaseHold;
       return this.#settleChild(runtime, record, () => runtime.resumeSkill(checkpointId, approval, { workloadToken: childWorkloadToken }));
     }
     const state = record?.resumePayload?.state;
@@ -150,7 +152,7 @@ export class DelegationRunner {
     if (!approvalId || String(approvalId) !== String(record.approvalId)) throw new Error('Approval ID mismatch');
     validateProfile(state.sandboxProfile, state.context.profileHash);
     const child = { agentId: record.agentId, maxSteps: state.maxSteps, allowedTools: state.allowedTools, sandboxProfile: state.sandboxProfile, profileHash: state.context.profileHash };
-    const runtime = this.childRuntime(child);
+    const runtime = this.childRuntime(child); runtime.releaseHold = releaseHold;
     return this.#settleChild(runtime, record, () => runtime.resumeFromCheckpoint(checkpointId, approval, { workloadToken: childWorkloadToken }));
   }
   // A child keeps its reservation while any approval of its own can still continue it.
@@ -162,18 +164,14 @@ export class DelegationRunner {
       const current = await this.checkpointStore.get(record.checkpointId).catch(() => null);
       // If another request claimed this approval, that one is running the child and settles it.
       const ended = current && (current.status === 'resumed' ? runtime.claimedCheckpointId === record.checkpointId : !['pending', 'approved', 'resuming'].includes(current.status));
-      if (ended && !await this.#hasOpenApproval(childRunId)) settle();
+      if (ended && !await this.#continues(runtime)) settle();
       throw error;
     } finally { this.#releaseRuntime(runtime); }
   }
-  // A store can save a child's next approval and still report an error. That approval can continue the child, so
-  // its steps stay reserved. If the store cannot be read, they stay reserved too: the parent gets fewer, never more.
-  // A delegation the child asked for has its own reservation, so it does not hold the child's steps.
-  async #hasOpenApproval(childRunId) {
-    if (!this.checkpointStore) return false;
-    const onExpire = record => { this.releaseReservation(record); if (record.kind !== 'delegation') this.runtime.dispatcher.releaseRun?.(record.runId); };
-    try { return (await this.checkpointStore.listPending({}, onExpire)).some(item => item.runId === childRunId && item.kind !== 'delegation'); } catch { return true; }
-  }
+  // A store can save a child's next approval and still report an error. That approval can continue the child, or is
+  // already in use, so the child's steps stay reserved, and whoever uses or closes it settles them. If the store cannot
+  // be read, they stay reserved too: the parent gets fewer, never more.
+  async #continues(runtime) { return runtime.nextApprovalId !== undefined && !await this.#neverSaved(runtime.nextApprovalId); }
   #ownsLineage(lineage) {
     return lineage?.rootAgentId === this.runtime.manifest.agentId || lineage?.parentAgentId === this.runtime.manifest.agentId;
   }
@@ -192,7 +190,7 @@ export class DelegationRunner {
       return scrub(scrub(output, credential), parentCredential);
     } catch (error) {
       const left = runtime.lastRunRemaining ?? child.maxSteps;
-      const settle = async () => { if (!await this.#hasOpenApproval(runId)) this.#settleReservation(parent.runId, runId, left); };
+      const settle = async () => { if (!await this.#continues(runtime)) this.#settleReservation(parent.runId, runId, left); };
       if (!settled && beforeTool && !beforeTool.isClosed?.()) {
         // The approval reopens and its reservation funds the retry, so charge this attempt on top of it.
         const used = Math.max(0, child.maxSteps - left);

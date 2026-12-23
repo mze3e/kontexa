@@ -783,3 +783,74 @@ for (const saved of [true, false]) test(`a routine whose nested approval save fa
   down = false; store.save = save; const second = await fire();
   assert.equal(second.status, saved ? 'failed' : 'suspended'); assert.equal((await listPending()).length, 1);
 });
+
+// Findings from the cumulative review of a3f2423.
+const slowClaims = routines => { const { dedupStore } = routines; const locked = dedupStore.locked.bind(dedupStore); return hold => { dedupStore.locked = async (...args) => { const value = await locked(...args); await hold; return value; }; }; };
+
+test('a routine that is still recording its suspension keeps the guards of the approval that already resumes it', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'guards-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  let paid = 0; let asked = 0; let approvers = 0; let release; const gate = new Promise(resolve => { release = resolve; });
+  // Kognita wants two approvals before it allows the payment.
+  const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName !== 'pay' || (body.approval && approvers > 1) ? { outcome: 'ALLOW' } : { outcome: 'HUMAN_APPROVAL', approvalId: `ap-${++asked}` } });
+  const { runtime, runner, store } = routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { pay: () => { paid++; return 'paid'; } }); const routines = runner({ dedupFilePath: join(dir, 'd.json') });
+  const slow = slowClaims(routines); let recorded; const fired = new Promise(resolve => { recorded = resolve; });
+  runtime.approvalAdapter = { ...adapter, verify: async request => { await new Promise(resolve => setTimeout(resolve, 10)); return adapter.verify(request); } };
+  // The approval arrives while the routine writes its claim, and the routine finishes while Kognita decides.
+  const dispatch = GovernedToolDispatcher.prototype.dispatch; t.after(() => { GovernedToolDispatcher.prototype.dispatch = dispatch; });
+  GovernedToolDispatcher.prototype.dispatch = async function (input) { if (input.approval) { release(); await fired; } return dispatch.call(this, input); };
+  let first; runtime.events.subscribe(event => { if (event.type === 'RUN_SUSPENDED' && !first) { slow(gate); approvers = 1; first = runtime.resumeFromCheckpoint(event.checkpointId, 'proof', { workloadToken: 'tok' }); } });
+  assert.equal((await routines.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' })).status, 'suspended');
+  recorded(); assert.equal((await first).status, 'suspended');
+  assert.deepEqual((await store.listPending()).map(item => item.approvalId), ['ap-2'], 'the second approval replaced the first');
+  approvers = 2; for (const item of await store.listPending()) await runtime.resumeFromCheckpoint(item.checkpointId, 'proof', { workloadToken: 'tok' });
+  assert.equal(paid, 1); assert.equal(runtime.suspensionGuards.size + runtime.toolGuards.size, 0);
+});
+
+test('a routine that is still recording its suspension does not remove the guard that closes a skill approval before a payment', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'guards-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  let release; const gate = new Promise(resolve => { release = resolve; }); let recorded; const fired = new Promise(resolve => { recorded = resolve; }); let during; let checkpointId; let resumed; let models = 0;
+  const url = await kognita(t, { chat: async body => { if (!usedTool(body) && ++models === 1) { release(); await fired; } return usedTool(body) ? done : callTool(); }, decide: body => body.toolName === 'skill.activate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' } : { outcome: 'ALLOW' } });
+  const { registry, skill } = payerSkill(); const { dispatcher, runtime, store } = system(url, { skillRegistry: registry, pay: async () => { during = (await store.get(checkpointId)).status; return 'paid'; } });
+  const routineRegistry = new RoutineRegistry(); routineRegistry.register({ routineId: 'skilled', purpose: 'research', subject: 's', agentId: 'parent', profileHash: profile.profileHash, maxSteps: 4, model: 'm', skill, trigger: { type: 'event', eventName: 'go', schema: {} } });
+  const routines = new RoutineRunner({ registry: routineRegistry, skills: registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter, dedupFilePath: join(dir, 'd.json') }); const slow = slowClaims(routines);
+  const save = store.save.bind(store); store.save = async record => { const saved = await save(record); checkpointId = record.checkpointId; slow(gate); setTimeout(() => { resumed = runtime.resumeFromCheckpoint(checkpointId, 'proof', { workloadToken: 'tok' }); }, 5); return saved; };
+  assert.equal((await routines.fire({ routineId: 'skilled', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' })).status, 'suspended');
+  recorded(); assert.equal((await resumed).status, 'finished'); assert.equal(during, 'resumed', 'the approval closed before the payment');
+});
+
+for (const state of ['used', 'unreadable']) test(`a routine is not retryable when its next approval was saved, reported as failed and is ${state}`, async t => {
+  let paid = 0; let asked = 0; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } : { outcome: 'ALLOW' } });
+  const pay = () => { paid++; return 'paid'; }; const { runner, store } = routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { pay }); const routines = runner();
+  const other = system(url, { store, pay }).runtime; // another process that shares the store
+  const save = store.save.bind(store); const get = store.get.bind(store);
+  store.save = async record => { await save(record); if (state === 'used') await other.resumeFromCheckpoint(record.checkpointId, 'proof', { workloadToken: 'tok' }); else store.get = async () => { throw new Error('store unavailable'); }; throw new Error('timed out'); };
+  const fire = () => routines.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  const first = await fire(); store.save = save; store.get = get;
+  assert.deepEqual([first.status, first.retryable], ['failed', false]); await fire();
+  assert.equal(asked, 1, 'the payment is not asked for again'); assert.equal(paid, state === 'used' ? 1 : 0);
+});
+
+for (const path of ['delegate', 'resumeChild']) test(`steps stay reserved when a child approval that was reported as failed is already in use (${path})`, async t => {
+  let asked = 0; let running; let finish; const started = new Promise(resolve => { running = resolve; }); const gate = new Promise(resolve => { finish = resolve; }); const target = path === 'delegate' ? 'pay-1' : 'pay-2';
+  const url = await kognita(t, { chat: async body => { const tools = body.messages.filter(message => message.role === 'tool').length; if (tools < (path === 'delegate' ? 1 : 2)) return callTool(); running(); await gate; return done; }, decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime); const elsewhere = system(url, { store }); const other = new DelegationRunner({ dispatcher: elsewhere.dispatcher, runtime: elsewhere.runtime });
+  const resumeWith = (owner, item) => owner.resumeChild({ checkpointId: item.checkpointId, childWorkloadToken: 'child-token', approvalId: item.approvalId, approval: 'proof' }); let resumed;
+  const save = store.save.bind(store); store.save = async record => { await save(record); if (record.approvalId !== target) return record; resumed = resumeWith(other, record); await started; throw new Error('timed out'); };
+  const first = runner.delegate({ parentHandle: handle, child: childOf({ maxSteps: 4 }), ...tokens });
+  if (path === 'delegate') await assert.rejects(first, /timed out/); else await assert.rejects(resumeWith(runner, await first), /timed out/);
+  assert.equal(handle.remainingSteps, 2, 'the running child still holds its steps'); finish(); assert.equal((await resumed).status, 'finished');
+});
+
+for (const kind of ['run', 'delegated child', 'skill']) test(`an event listener can approve each approval of a ${kind} in turn, and an overlapping one is still refused`, async t => {
+  let paid = 0; let asked = 0; const url = await kognita(t, { chat: body => body.messages.filter(message => message.role === 'tool').length < 2 ? callTool() : done, decide: body => body.toolName === 'skill.activate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' } : body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } : { outcome: 'ALLOW' } });
+  const { registry, skill } = payerSkill(); const { runtime, dispatcher } = system(url, { skillRegistry: registry, pay: () => { paid++; return 'paid'; } }); const runner = new DelegationRunner({ dispatcher, runtime });
+  let release; const gate = new Promise(resolve => { release = resolve; }); runtime.approvalAdapter = { ...adapter, verify: async request => { if (request.approvalId === 'pay-2') await gate; else await new Promise(resolve => setTimeout(resolve, 10)); return adapter.verify(request); } };
+  const approve = event => kind === 'delegated child' ? runner.resumeChild({ checkpointId: event.checkpointId, childWorkloadToken: 'child-token', approvalId: event.approvalId, approval: 'proof' }) : runtime.resumeFromCheckpoint(event.checkpointId, 'proof', { workloadToken: 'parent-token' });
+  const events = []; const approvals = []; runtime.events.subscribe(event => { if (event.type === 'APPROVAL_REQUIRED') { events.push(event); const approval = approve(event); approval.catch(() => {}); approvals.push(approval); } });
+  if (kind === 'delegated child') await runner.delegate({ parentHandle: liveParent(runtime), child: childOf({ maxSteps: 4 }), ...tokens });
+  else { const run = await runtime.run({ ...parentRun, ...(kind === 'skill' ? { skill } : {}) }); if (kind === 'skill') await runtime.resumeSkill(run.checkpointId, 'proof', { workloadToken: 'parent-token' }); }
+  assert.equal((await approvals[0]).status, 'suspended');
+  // The first resume has returned. The second one still holds the run while Kognita verifies it.
+  const overlap = await Promise.race([approve(events[1]).then(result => result.status, error => error.message), new Promise(resolve => setTimeout(() => resolve('not refused'), 100))]);
+  release(); assert.equal(overlap, 'Run already active'); assert.equal((await approvals[1]).status, 'finished'); assert.equal(paid, 2);
+});
