@@ -52,7 +52,7 @@ These controls do not provide OS isolation: an allowed executable can access res
 
 A process that stops while resuming leaves its checkpoint in `resuming`. Call `checkpointStore.recoverResuming(checkpointId, staleMs)` (30 seconds by default) from an operator task. It returns tool, skill and routine approvals to `approved`, and closes delegations. Do not recover a checkpoint whose worker may still be alive.
 
-A skill or delegation approval closes before its first tool runs. A plain tool approval does not, so a crash inside the handler followed by recovery runs the handler again with the same `context.governance.idempotencyKey`. Handlers with side effects must honour that key. Set `dedupFilePath` wherever a routine can cause side effects: without it, a crash during an approved routine followed by recovery can repeat them.
+A skill, delegation or routine approval closes before its first tool runs. A plain tool approval does not, so a crash inside the handler followed by recovery runs the handler again with the same `context.governance.idempotencyKey`. Handlers with side effects must honour that key. Set `dedupFilePath` wherever a routine can cause side effects: without it, a restarted process does not know that a trigger already ran.
 
 A custom `CheckpointStore` should implement `handoff(checkpointId, resolution, successor)` as one atomic write that closes the claimed checkpoint and saves its successor. Without it, Kontexa closes the old approval first, so a failed save loses the continuation but never leaves two live approvals. A store with `handoff` must also save `spentSteps` from `releaseResuming`.
 

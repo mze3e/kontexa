@@ -285,7 +285,9 @@ test('routine payment is not repeated after a checkpoint write fails', async t =
   const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher });
   const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
   const pending = await runner.fire({ routineId: 'pay', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
-  await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }));
+  const failed = await runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' });
+  assert.deepEqual([failed.status, failed.retryable, payments], ['failed', true, 0], 'the approval must be closed before the payment runs');
+  assert.equal((await runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' })).status, 'fired');
   await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }));
   assert.equal(payments, 1);
 });

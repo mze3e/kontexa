@@ -83,10 +83,15 @@ test('blocker A: an approved routine that already paid is not paid again after r
   const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, dedupFilePath: path, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
   const pending = await runner.fire({ routineId: 'pay', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
   const markResumed = store.markResumed.bind(store);
-  store.markResumed = async () => { throw new Error('crash after payment'); };
-  await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }));
-  assert.equal(payments, 1);
+  store.markResumed = async () => { throw new Error('close failed'); };
+  const failed = await runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' });
+  assert.deepEqual([failed.status, failed.retryable, payments], ['failed', true, 0], 'the approval must be closed before the payment runs');
   store.markResumed = markResumed;
+  const open = await store.get(pending.checkpointId);
+  assert.equal((await runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' })).status, 'fired');
+  assert.equal(payments, 1);
+  // Even if the closed record were restored as resuming, the saved tool marker blocks a second payment.
+  store.items[pending.checkpointId] = { ...open, status: 'resuming', claimedAt: new Date(0).toISOString() };
   await store.recoverResuming(pending.checkpointId, 0);
   await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }), /already ran/);
   assert.equal(payments, 1);
@@ -273,13 +278,13 @@ test('a used routine approval stays closed when its tool requests another approv
     const runtime = new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 2 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher, checkpointStore: store, approvalAdapter: adapter });
     const runner = new RoutineRunner({ registry, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter, dedupFilePath });
     const pending = await runner.fire({ routineId: 'pay', triggerId: 't', eventName: 'event', payload: { value: 'x' }, workloadToken: 'valid' });
-    const close = store.markResumed.bind(store); let fail = true;
-    store.markResumed = async (...args) => { if (fail) { fail = false; throw new Error('write failed'); } return close(...args); };
+    const close = store.handoff.bind(store); let fail = true;
+    store.handoff = async (...args) => { await close(...args); if (fail) { fail = false; throw new Error('write reported as failed'); } };
     const before = toolApprovals;
+    const result = await runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' });
+    assert.deepEqual([result.status, result.retryable], ['failed', false]);
+    assert.equal((await store.get(pending.checkpointId)).status, 'resumed');
     await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }));
-    const state = await store.get(pending.checkpointId);
-    assert.ok(['resuming', 'resumed'].includes(state.status));
-    if (state.status === 'resuming') { await store.recoverResuming(pending.checkpointId, 0); await assert.rejects(runner.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' })); }
     assert.equal(toolApprovals, before + 1);
     assert.equal((await store.listPending()).filter(item => item.toolName === 'pay').length, 1);
   }

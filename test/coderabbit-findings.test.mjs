@@ -2,7 +2,7 @@ import http from 'node:http';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { GovernedRuntime } from '../src/runtime.js';
@@ -431,4 +431,28 @@ test('A4: a stored checkpoint from before per-run limits resumes under the manif
   store.items.edited = structuredClone({ ...store.items[id], checkpointId: 'edited', resumePayload: { ...store.items[id].resumePayload, checkpointId: 'edited', state: { ...full, maxSteps: undefined } } });
   await assert.rejects(runtime.resumeFromCheckpoint('edited', 'proof'), /Invalid checkpoint step cap/);
   await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof'), /Run step cap exceeded/); assert.equal(chats, 3); assert.equal((await store.get(id)).status, 'resumed');
+});
+
+for (const payOutcome of ['ALLOW', 'HUMAN_APPROVAL']) test(`one routine approval is used once after a crash and recovery without dedupFilePath (pay ${payOutcome})`, async t => {
+  let paid = 0; let crash = true; let approvals = 0; let stopped; const crashed = new Promise(resolve => { stopped = resolve; });
+  const hang = () => { crash = false; stopped(); return new Promise(() => {}); };
+  const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'routine.trigger' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'rap' } : payOutcome === 'ALLOW' ? { outcome: 'ALLOW' } : { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++approvals}` } });
+  const store = new InMemoryCheckpointStore();
+  // Each call builds a fresh runtime and runner, as a restarted process would.
+  const start = () => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store, pay: () => { paid++; return crash ? hang() : 'paid'; } }).runner();
+  const { checkpointId } = await start().fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  const save = store.save.bind(store); if (payOutcome === 'HUMAN_APPROVAL') store.save = async record => { await save(record); return crash ? hang() : record; };
+  start().resumeTrigger(checkpointId, { workloadToken: 'tok', approval: 'proof' }).catch(() => {}); await crashed;
+  await store.recoverResuming(checkpointId, 0).catch(() => {});
+  await start().resumeTrigger(checkpointId, { workloadToken: 'tok', approval: 'proof' }).catch(() => {});
+  assert.deepEqual([paid, approvals, (await store.listPending()).length], payOutcome === 'ALLOW' ? [1, 0, 0] : [0, 1, 1]);
+});
+
+test('the dedup file does not keep model output', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dedup-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json');
+  const url = await kognita(t, { chat: () => ({ role: 'assistant', content: 'client-portfolio-text' }) }); const { runner } = routineSystem(url, { type: 'event', eventName: 'go', schema: {} });
+  const input = { routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' };
+  const fired = await runner({ dedupFilePath }).fire(input); assert.equal(fired.result.message.content, 'client-portfolio-text');
+  const saved = await readFile(dedupFilePath, 'utf8'); assert.ok(saved.includes('completed')); assert.ok(!saved.includes('client-portfolio-text'));
+  assert.equal((await runner({ dedupFilePath }).fire(input)).status, 'blocked');
 });
