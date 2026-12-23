@@ -202,9 +202,11 @@ export class DelegationRunner {
 }
 function reservationOf(record) {
   const payload = record?.resumePayload;
-  if (record?.kind === 'delegation') return { parentRunId: record.runId, childRunId: payload?.runId, saved: payload?.reservedSteps };
+  // Failed attempts already used these steps, so they are never refunded.
+  const unspent = steps => Number.isSafeInteger(steps) ? Math.max(0, steps - (payload.spentSteps ?? 0)) : undefined;
+  if (record?.kind === 'delegation') return { parentRunId: record.runId, childRunId: payload?.runId, saved: unspent(payload?.reservedSteps) };
   const lineage = payload?.context?.lineage ?? payload?.state?.context?.lineage;
-  return { parentRunId: lineage?.parentRunId, childRunId: record?.runId, saved: payload?.state?.remainingSteps ?? payload?.continuation?.maxSteps };
+  return { parentRunId: lineage?.parentRunId, childRunId: record?.runId, saved: payload?.state?.remainingSteps ?? unspent(payload?.continuation?.maxSteps) };
 }
 
 function validateProfile(input, hash) {

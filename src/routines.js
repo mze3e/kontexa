@@ -141,6 +141,12 @@ export class RoutineRunner {
     return this.#liveApproval(claim?.checkpointId, listed);
   }
   #listOpen() { return this.checkpointStore.listPending({}, record => this.#releaseExpired(record)); }
+  // A store can save a run's next approval and still report an error. That approval continues the run, so the
+  // trigger must not start it again.
+  async #savedApproval(runId) {
+    const store = this.runtime.checkpointStore; if (!store) return null;
+    try { return (await store.listPending({}, record => this.#releaseExpired(record))).find(item => item.runId === runId && item.toolName !== 'routine.trigger') ?? null; } catch { return null; }
+  }
   // The inbox resumes a run's later approvals through the runtime, so follow the run to the one that is open now.
   async #liveApproval(checkpointId, listed) {
     const record = checkpointId ? await this.checkpointStore.get(checkpointId) : null;
@@ -199,17 +205,18 @@ export class RoutineRunner {
       const output = scrub({ ...base, ...refs, status: 'fired', runId: context.runId, result }, context.workloadToken);
       await this.#setClaim(base.idempotencyKey, { state: 'completed' }); return output;
     } catch {
-      const retryable = !toolRan && !progressed;
+      const saved = toolRan || progressed ? null : await this.#savedApproval(context.runId);
+      const retryable = !toolRan && !progressed && !saved;
       if (retryable) { this.#retrySlots.add(base.idempotencyKey); if (scheduledAt) { this.#retryScheduled.set(base.idempotencyKey, scheduledAt); this.#retrySlotStarts.set(`${routine.routineId}:${scheduledAt}`, Date.parse(base.triggerId)); this.#retryByRoutine.set(routine.routineId, { scheduledAt, slotStart: Date.parse(base.triggerId) }); } } else { this.#retrySlots.delete(base.idempotencyKey); this.#retryScheduled.delete(base.idempotencyKey); if (scheduledAt) this.#retrySlotStarts.delete(`${routine.routineId}:${scheduledAt}`); }
       let owned;
-      try { owned = await this.#setClaim(base.idempotencyKey, { state: retryable ? 'retryable' : 'completed', toolRan }); }
+      try { owned = await this.#setClaim(base.idempotencyKey, saved ? { state: 'suspended', checkpointId: saved.checkpointId } : { state: retryable ? 'retryable' : 'completed', toolRan }); }
       catch (error) { if (!progressed && !toolRan) throw error; owned = false; }
       let effectiveRetryable = retryable && owned;
       if (retryable && !owned && this.dedupStore) {
         const current = await this.dedupStore.locked(store => store.items[base.idempotencyKey] ?? null);
         effectiveRetryable = current ? current.toolRan !== true : true;
       }
-      return { ...base, ...refs, status: 'failed', reason: 'Routine execution failed', retryable: effectiveRetryable };
+      return { ...base, ...refs, status: 'failed', reason: 'Routine execution failed', retryable: effectiveRetryable, ...(saved ? { checkpointId: saved.checkpointId, approvalId: saved.approvalId } : {}) };
     } finally {
       if (heartbeat) clearInterval(heartbeat);
       this.runtime.toolGuards?.delete(context.runId); this.runtime.suspensionGuards?.delete(context.runId);
@@ -254,7 +261,8 @@ export class RoutineRunner {
       }
       executionSettled = true;
       this.#firings.set(idempotencyKey, Promise.resolve(result));
-      await close();
+      // With a saved successor and a failed report, this approval may already be closed.
+      if (close.isClosed() || (await this.checkpointStore.get(checkpointId))?.status === 'resuming') await close();
       return result;
     } catch (error) {
       if (!executionSettled && !close.isClosed()) await this.checkpointStore.releaseResuming(checkpointId);

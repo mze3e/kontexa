@@ -31,7 +31,7 @@ export class GovernedRuntime {
   }
   async #executeRun({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } = {}, resumedActivation) {
     if (!Array.isArray(messages) || typeof model !== 'string' || !model) throw new TypeError('Messages and model are required');
-    if (!resumedActivation && reservedRuns.get(this).has(runId)) throw new Error('Run already active');
+    if (!resumedActivation && (reservedRuns.get(this).has(runId) || this.getActiveRunHandle(runId))) throw new Error('Run already active');
     if (maxSteps !== undefined && (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > this.manifest.stepCap)) throw new TypeError('Invalid run step cap');
     if (allowedTools !== undefined && (!Array.isArray(allowedTools) || allowedTools.some(x => typeof x !== 'string'))) throw new TypeError('Invalid allowed tools');
     let activeSkill;
@@ -118,7 +118,10 @@ export class GovernedRuntime {
     // Hold the run ID before the first await, so an overlapping resume cannot replace or remove this run's guards.
     if (continuation && (this.getActiveRunHandle(runId) || reserved.has(runId))) throw new Error('Run already active');
     if (continuation) reserved.add(runId);
-    let close;
+    // A child's retries share its parent's reservation, so each one gets only the steps earlier attempts left.
+    const spentSteps = Number.isSafeInteger(record.resumePayload.spentSteps) ? Math.max(0, record.resumePayload.spentSteps) : 0;
+    const childSteps = continuation?.lineage ? (continuation.maxSteps ?? this.manifest.stepCap) - spentSteps : undefined;
+    let close; let running;
     try {
       const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
       if (!continuation) return activated;
@@ -127,14 +130,20 @@ export class GovernedRuntime {
       close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId });
       this.toolGuards ??= new Map(); this.toolGuards.set(runId, close);
       this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, close);
-      const result = await this.#executeRun({ ...continuation, workloadToken: options.workloadToken, skill: { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 } }, activated);
+      if (childSteps !== undefined) this.lastRunRemaining = undefined;
+      running = true;
+      const result = await this.#executeRun({ ...continuation, ...(childSteps === undefined ? {} : { maxSteps: childSteps }), workloadToken: options.workloadToken, skill: { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 } }, activated);
       await close();
       return result;
     } catch (error) {
       // No handler runs before close succeeds, so an open claim here is safe to retry.
       if (close && !close.isClosed()) {
+        const left = running && childSteps !== undefined ? this.lastRunRemaining ?? childSteps : undefined;
         const current = await this.checkpointStore.get(checkpointId);
-        if (current?.status === 'resuming') await this.checkpointStore.releaseResuming(checkpointId);
+        if (current?.status === 'resuming') {
+          if (left !== undefined && left < 1) await close();
+          else await this.checkpointStore.releaseResuming(checkpointId, left === undefined || left === childSteps ? undefined : { spentSteps: spentSteps + childSteps - left });
+        }
       }
       throw error;
     } finally {
@@ -161,20 +170,27 @@ export class GovernedRuntime {
     if (verified.decisionId !== record.decisionId || verified.evidenceId !== record.evidenceId || String(verified.approvalId) !== String(record.approvalId) || verified.runId !== record.runId || verified.agentId !== record.agentId || verified.toolName !== record.toolName || verified.argumentsHash !== argumentsHash(record.toolArgs)) throw new Error('Kognita did not verify the approval');
     if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.dispatcher.releaseRun?.(record.runId); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
-    let started = false; let completed = false;
+    const runId = record.resumePayload.state.context.runId;
+    if (this.getActiveRunHandle(runId) || reservedRuns.get(this).has(runId)) throw new Error('Run already active');
+    // If Kognita or its proxy asks for a further approval instead of running the tool, that approval replaces this one.
+    let claimed = false; let started = false;
+    const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });
+    const claim = async () => { if (!claimed) { await this.checkpointStore.claimResuming(checkpointId); claimed = true; } };
+    const handOver = async successor => { await claim(); await close(successor); };
+    this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, handOver);
     try {
-      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, workloadToken: options.workloadToken, beforeHandler: async () => { await this.checkpointStore.claimResuming(checkpointId); started = true; }, afterHandler: async () => { if (!started) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId }); completed = true; }, retryable: async () => !started && ['pending', 'approved'].includes((await this.checkpointStore.get(checkpointId))?.status) });
-      if (started && !completed) {
-        await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });
-        completed = true;
-      }
+      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, workloadToken: options.workloadToken, beforeHandler: async () => { await claim(); started = true; }, afterHandler: async () => { if (started) await close(); }, retryable: async () => !started && ['pending', 'approved', ...(claimed ? ['resuming'] : [])].includes((await this.checkpointStore.get(checkpointId))?.status) });
+      if (started) await close();
       return result;
     } catch (error) {
-      if (started && !completed) {
-        try { await this.checkpointStore.markResumed(checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId }); } catch { /* keep the claim closed to the retry path only when the write succeeds */ }
+      if (started) {
+        try { await close(); } catch { /* keep the claim closed to the retry path only when the write succeeds */ }
+      } else if (claimed && !close.isClosed()) {
+        // No handler ran and the next approval was not saved, so this approval can be retried.
+        if ((await this.checkpointStore.get(checkpointId))?.status === 'resuming') await this.checkpointStore.releaseResuming(checkpointId);
       }
       throw error;
-    }
+    } finally { if (this.suspensionGuards.get(runId) === handOver) this.suspensionGuards.delete(runId); }
   }
   async resume(checkpoint, approval, options = {}) {
     if ((checkpoint?.checkpointId && !options[durableResume]) || (this.checkpointStore && !options[durableResume])) throw new Error('Use resumeFromCheckpoint for durable checkpoints');
