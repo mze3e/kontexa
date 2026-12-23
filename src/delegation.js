@@ -144,9 +144,16 @@ export class DelegationRunner {
     try { const result = await resume(); if (result.status !== 'suspended') settle(); return result; }
     catch (error) {
       const current = await this.checkpointStore.get(record.checkpointId).catch(() => null);
-      if (current && !['pending', 'approved', 'resuming'].includes(current.status)) settle();
+      if (current && !['pending', 'approved', 'resuming'].includes(current.status) && !await this.#hasOpenApproval(childRunId)) settle();
       throw error;
     } finally { this.#releaseRuntime(runtime); }
+  }
+  // A store can save a child's next approval and still report an error. That approval can continue the child, so
+  // its steps stay reserved. If the store cannot be read, they stay reserved too: the parent gets fewer, never more.
+  async #hasOpenApproval(childRunId) {
+    if (!this.checkpointStore) return false;
+    const onExpire = record => { this.releaseReservation(record); if (record.kind !== 'delegation') this.runtime.dispatcher.releaseRun?.(record.runId); };
+    try { return (await this.checkpointStore.listPending({}, onExpire)).some(item => item.runId === childRunId); } catch { return true; }
   }
   #ownsLineage(lineage) {
     return lineage?.rootAgentId === this.runtime.manifest.agentId || lineage?.parentAgentId === this.runtime.manifest.agentId;
@@ -166,6 +173,7 @@ export class DelegationRunner {
       return scrub(scrub(output, credential), parentCredential);
     } catch (error) {
       const left = runtime.lastRunRemaining ?? child.maxSteps;
+      const settle = async () => { if (!await this.#hasOpenApproval(runId)) this.#settleReservation(parent.runId, runId, left); };
       if (!settled && beforeTool && !beforeTool.isClosed?.()) {
         // The approval reopens and its reservation funds the retry, so charge this attempt on top of it.
         const used = Math.max(0, child.maxSteps - left);
@@ -174,9 +182,9 @@ export class DelegationRunner {
           // Saving the child's own approval failed after the parent ended: retry inside what is left of the reservation.
           if (!handle && left && beforeTool.handoffFailed?.()) error.delegationSpentSteps = used;
           else try { if (!handle) throw new Error('Parent is no longer active'); handle.reserveSteps(used, attempt); handle.noteReservedUse(used, attempt); }
-          catch { error.delegationRetryUnsafe = true; this.#settleReservation(parent.runId, runId, left); }
+          catch { error.delegationRetryUnsafe = true; await settle(); }
         }
-      } else if (!settled) this.#settleReservation(parent.runId, runId, left);
+      } else if (!settled) await settle();
       throw error;
     } finally { this.#releaseRuntime(runtime); }
   }

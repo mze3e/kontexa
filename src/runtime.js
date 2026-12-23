@@ -12,6 +12,7 @@ const durableResume = Symbol('durableResume');
 const activatedSkill = Symbol('activatedSkill');
 const activeRuns = new WeakMap();
 const reservedRuns = new WeakMap();
+const suspendingHandles = new WeakSet();
 export class GovernedRuntime {
   constructor(config) {
     rejectCredentials(Object.fromEntries(Object.entries(config ?? {}).filter(([key]) => !['gateway', 'dispatcher', 'events', 'hooks', 'checkpointStore', 'approvalAdapter'].includes(key))));
@@ -23,7 +24,8 @@ export class GovernedRuntime {
     this.events = config.events ?? new EventStream();
     if (config.hooks?.onEvent) this.events.subscribe(config.hooks.onEvent);
   }
-  getActiveRunHandle(runId) { return activeRuns.get(this).get(runId); }
+  // A run that is saving its suspended state has no usable handle: steps reserved from it now would not be saved.
+  getActiveRunHandle(runId) { const handle = activeRuns.get(this).get(runId); return handle && !suspendingHandles.has(handle) ? handle : undefined; }
   emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const skill = this.activeSkills?.get(fields.runId); const pin = skill ? { name: skill.name, version: skill.version, sha256: skill.sha256, decisionId: skill.decisionId, evidenceId: skill.evidenceId, citations: skill.citations } : undefined; const event = createEvent(type, scrub({ ...fields, ...(lineage ? { lineage } : {}), ...(pin ? { skill: pin } : {}) }, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
   async run(input = {}) {
     const safe = input && typeof input === 'object' ? { messages: input.messages, model: input.model, tools: input.tools, sessionId: input.sessionId, runId: input.runId, workloadToken: input.workloadToken, purpose: input.purpose, subject: input.subject, location: input.location, principalId: input.principalId, lineage: input.lineage, allowedTools: input.allowedTools, maxSteps: input.maxSteps, skill: input.skill, scopes: input.scopes, entitlements: input.entitlements, permissions: input.permissions, profileHash: input.profileHash, sandboxProfile: input.sandboxProfile, decisionId: input.decisionId, evidenceId: input.evidenceId, delegationDepth: input.delegationDepth, rootRunId: input.rootRunId } : {};
@@ -31,7 +33,7 @@ export class GovernedRuntime {
   }
   async #executeRun({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } = {}, resumedActivation) {
     if (!Array.isArray(messages) || typeof model !== 'string' || !model) throw new TypeError('Messages and model are required');
-    if (!resumedActivation && (reservedRuns.get(this).has(runId) || this.getActiveRunHandle(runId))) throw new Error('Run already active');
+    if (!resumedActivation && (reservedRuns.get(this).has(runId) || activeRuns.get(this).has(runId))) throw new Error('Run already active');
     if (maxSteps !== undefined && (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > this.manifest.stepCap)) throw new TypeError('Invalid run step cap');
     if (allowedTools !== undefined && (!Array.isArray(allowedTools) || allowedTools.some(x => typeof x !== 'string'))) throw new TypeError('Invalid allowed tools');
     let activeSkill;
@@ -80,20 +82,20 @@ export class GovernedRuntime {
     const snapshot = freeze(structuredClone({ ...publicContext, allowedTools: state.allowedTools, sandboxProfile: extra.sandboxProfile ?? state.sandboxProfile, ...extra }));
     let decisionId = extra.decisionId ?? state.context.decisionId, evidenceId = extra.evidenceId ?? state.context.evidenceId;
     const handle = { ...snapshot, get decisionId() { return decisionId; }, get evidenceId() { return evidenceId; }, get remainingSteps() { return remaining; }, consumeStep() {
-      if (runs.get(id) !== handle) throw new Error('Run handle is not active');
+      if (runs.get(id) !== handle || suspendingHandles.has(handle)) throw new Error('Run handle is not active');
       if (remaining < 1) throw new Error('Run step cap exceeded');
       remaining -= 1; save();
     }, reservedSteps(childRunId = '') { return reservations.get(childRunId) ?? 0;
     }, reserveSteps(count, childRunId = '') {
-      if (runs.get(id) !== handle) throw new Error('Run handle is not active');
+      if (runs.get(id) !== handle || suspendingHandles.has(handle)) throw new Error('Run handle is not active');
       if (!Number.isSafeInteger(count) || count < 1 || remaining < count) throw new Error('Child step cap exceeded');
       remaining -= count; reservations.set(childRunId, (reservations.get(childRunId) ?? 0) + count); save();
     }, noteReservedUse(count, childRunId = '') {
-      if (runs.get(id) !== handle) throw new Error('Run handle is not active');
+      if (runs.get(id) !== handle || suspendingHandles.has(handle)) throw new Error('Run handle is not active');
       if (!Number.isSafeInteger(count) || count < 0 || count > (reservations.get(childRunId) ?? 0)) throw new Error('Child step cap exceeded');
       spend(childRunId, count, false);
     }, releaseSteps(count, childRunId = '') {
-      if (runs.get(id) !== handle) throw new Error('Run handle is not active');
+      if (runs.get(id) !== handle || suspendingHandles.has(handle)) throw new Error('Run handle is not active');
       if (!Number.isSafeInteger(count) || count < 1 || count > (reservations.get(childRunId) ?? 0)) throw new Error('Child step cap exceeded');
       spend(childRunId, count, true);
     }, clearCredential() { credential = undefined; } };
@@ -116,7 +118,7 @@ export class GovernedRuntime {
     const continuation = record?.resumePayload?.continuation;
     const runId = continuation?.runId; const reserved = reservedRuns.get(this);
     // Hold the run ID before the first await, so an overlapping resume cannot replace or remove this run's guards.
-    if (continuation && (this.getActiveRunHandle(runId) || reserved.has(runId))) throw new Error('Run already active');
+    if (continuation && (activeRuns.get(this).has(runId) || reserved.has(runId))) throw new Error('Run already active');
     if (continuation) reserved.add(runId);
     // A child's retries share its parent's reservation, so each one gets only the steps earlier attempts left.
     const spentSteps = Number.isSafeInteger(record.resumePayload.spentSteps) ? Math.max(0, record.resumePayload.spentSteps) : 0;
@@ -171,7 +173,7 @@ export class GovernedRuntime {
     if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.dispatcher.releaseRun?.(record.runId); throw new Error(`Approval ${verified.status}`); }
     if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
     const runId = record.resumePayload.state.context.runId;
-    if (this.getActiveRunHandle(runId) || reservedRuns.get(this).has(runId)) throw new Error('Run already active');
+    if (activeRuns.get(this).has(runId) || reservedRuns.get(this).has(runId)) throw new Error('Run already active');
     // If Kognita or its proxy asks for a further approval instead of running the tool, that approval replaces this one.
     let claimed = false; let started = false;
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });
@@ -224,6 +226,7 @@ export class GovernedRuntime {
   }
   async suspend(state, toolCall, remainingCalls, result) {
     const guard = this.suspensionGuards?.get(state.context.runId);
+    const handle = activeRuns.get(this).get(state.context.runId); if (handle) suspendingHandles.add(handle);
     const { updateReferences: _updateReferences, ...serializableState } = state;
     const savedState = structuredClone(serializableState); delete savedState.context.workloadToken;
     const normalizedArgs = boundArguments(this.dispatcher, toolCall.function.name, JSON.parse(toolCall.function.arguments), state.context);

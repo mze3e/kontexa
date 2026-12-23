@@ -554,3 +554,55 @@ test('a routine approval stays retryable when its nested approval cannot be save
   assert.deepEqual((await store.listPending()).map(item => item.checkpointId), [next.checkpointId]);
   await runtime.resumeFromCheckpoint(next.checkpointId, 'proof', { workloadToken: 'tok' }); assert.equal(paid, 1);
 });
+
+// Findings from the cumulative review of 2c75245.
+for (const path of ['delegate', 'resumeChild']) test(`steps stay reserved while a child approval is live that was saved but reported as failed (${path})`, async t => {
+  let asked = 0; const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const report = name => { const write = store[name].bind(store); store[name] = async (...args) => { await write(...args); throw new Error('connection lost'); }; return () => { store[name] = write; }; };
+  let restore;
+  if (path === 'delegate') { restore = report('save'); await assert.rejects(runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }), /connection lost/); }
+  else {
+    const first = await runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }); restore = report('handoff');
+    await assert.rejects(runner.resumeChild({ checkpointId: first.checkpointId, childWorkloadToken: 'child-token', approvalId: 'pay-1', approval: 'proof' }), /connection lost/);
+  }
+  restore();
+  const [live, ...others] = await store.listPending(); assert.equal(others.length, 0); assert.equal(live.resumePayload.state.remainingSteps, 2);
+  assert.equal(handle.remainingSteps, 3, 'the live child can still use its reservation');
+  // Once that approval closes, the parent gets back only what the child left.
+  await new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, delegationRunner: runner }).decide(live.checkpointId, { decision: 'deny' }, { name: 'Pat' });
+  assert.equal(handle.remainingSteps, 5);
+});
+
+for (const when of ['while its state is saved', 'from a RUN_SUSPENDED listener']) test(`a suspending run cannot start a delegation outside its step cap (${when})`, async t => {
+  let calls = 0; let started; const url = await kognita(t, { chat: (_body, agent) => { calls++; return agent === 'parent' ? callTool() : done; }, decide: body => body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); let handle;
+  const complete = runtime.gateway.complete.bind(runtime.gateway); runtime.gateway.complete = async (body, context) => { if (context.agentId === 'parent') handle = runtime.getActiveRunHandle('parent-run'); return complete(body, context); };
+  const start = () => { started ??= runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }).then(result => result.status, error => error.message); return started; };
+  if (when.startsWith('while')) { const save = store.save.bind(store); store.save = async record => { await start(); return save(record); }; }
+  else runtime.events.subscribe(event => { if (event.type === 'RUN_SUSPENDED') start(); });
+  const suspended = await runtime.run(parentRun);
+  assert.equal(await started, 'Active parent handle required'); assert.equal(calls, 1);
+  assert.throws(() => handle.reserveSteps(1, 'late'), /not active/);
+  assert.equal((await store.get(suspended.checkpoint.checkpointId)).resumePayload.state.remainingSteps, 5);
+  await assert.rejects(runtime.run(parentRun).then(() => { throw new Error('unexpected'); }), /unexpected/, 'the run ID is free again');
+});
+
+test('a recovered child skill approval closes, because its used steps are unknown', async t => {
+  let calls = 0; let stopped; const crashed = new Promise(resolve => { stopped = resolve; });
+  const url = await kognita(t, { chat: () => { calls++; if (calls < 3) return callTool('pay', '{bad'); stopped(); return new Promise(() => {}); }, decide: body => body.toolName === 'skill.activate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' } : { outcome: 'ALLOW' } });
+  const { registry, skill } = payerSkill(); const { runtime, dispatcher, store } = system(url, { skillRegistry: registry }); const runner = new DelegationRunner({ dispatcher, runtime });
+  const child = await runner.delegate({ parentHandle: liveParent(runtime), child: childOf({ skill }), ...tokens });
+  const direct = await runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research', profileHash: profile.profileHash, skill });
+  runner.resumeChild({ checkpointId: child.checkpointId, childWorkloadToken: 'child-token', approvalId: 'skill-ap', approval: 'proof' }).catch(() => {}); await crashed;
+  assert.equal((await store.recoverResuming(child.checkpointId, 0)).status, 'resumed');
+  await store.claimResuming(direct.checkpointId); assert.equal((await store.recoverResuming(direct.checkpointId, 0)).status, 'approved', 'a skill approval outside a delegation stays usable');
+});
+
+test('a child cannot be given a tool, scope, entitlement or permission its parent lacks', async t => {
+  let asked = 0; const url = await kognita(t, { decide: () => { asked++; return { outcome: 'ALLOW' }; } });
+  const { runtime, dispatcher } = system(url); dispatcher.register('refund', () => 'refunded', profile.profileHash);
+  const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  for (const [key, value] of [['allowedTools', 'refund'], ['scopes', 'extra'], ['entitlements', 'extra'], ['permissions', 'extra']]) await assert.rejects(runner.delegate({ parentHandle: handle, child: childOf({ [key]: [value] }), ...tokens }), new RegExp(`${key} exceeds parent authority`));
+  assert.equal(asked, 0, 'refused before Kognita is asked'); assert.equal(handle.remainingSteps, 6);
+});
