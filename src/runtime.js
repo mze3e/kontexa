@@ -126,6 +126,7 @@ export class GovernedRuntime {
     let close; let running;
     try {
       const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
+      this.claimedCheckpointId = checkpointId;
       if (!continuation) return activated;
       // Close the approval before the first tool or nested approval, so a crash or a failed write
       // cannot leave a checkpoint that recovers and runs the same tool again.
@@ -177,7 +178,7 @@ export class GovernedRuntime {
     // If Kognita or its proxy asks for a further approval instead of running the tool, that approval replaces this one.
     let claimed = false; let started = false;
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });
-    const claim = async () => { if (!claimed) { await this.checkpointStore.claimResuming(checkpointId); claimed = true; } };
+    const claim = async () => { if (!claimed) { await this.checkpointStore.claimResuming(checkpointId); claimed = true; this.claimedCheckpointId = checkpointId; } };
     const handOver = async successor => { await claim(); await close(successor); };
     this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, handOver);
     try {

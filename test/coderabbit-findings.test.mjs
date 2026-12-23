@@ -606,3 +606,71 @@ test('a child cannot be given a tool, scope, entitlement or permission its paren
   for (const [key, value] of [['allowedTools', 'refund'], ['scopes', 'extra'], ['entitlements', 'extra'], ['permissions', 'extra']]) await assert.rejects(runner.delegate({ parentHandle: handle, child: childOf({ [key]: [value] }), ...tokens }), new RegExp(`${key} exceeds parent authority`));
   assert.equal(asked, 0, 'refused before Kognita is asked'); assert.equal(handle.remainingSteps, 6);
 });
+
+// Findings from the cumulative review of 336c465.
+test('a second approval of the same child does not refund steps the first one is using', async t => {
+  let calls = 0; let paid = 0; let running; let finish; const started = new Promise(resolve => { running = resolve; }); const gate = new Promise(resolve => { finish = resolve; });
+  const url = await kognita(t, { chat: async () => { calls++; if (calls === 1) return callTool(); if (calls === 2) { running(); await gate; } return calls < 4 ? callTool('pay', '{bad') : done; }, decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url, { pay: () => { paid++; return 'paid'; } }); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const child = await runner.delegate({ parentHandle: handle, child: childOf({ maxSteps: 4 }), ...tokens });
+  // Both requests pass the first status check; the second verification returns after the first request has claimed and run the tool.
+  let verified = 0; runtime.approvalAdapter = { ...adapter, verify: async request => { if (++verified === 2) await started; return adapter.verify(request); } };
+  const inbox = new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, delegationRunner: runner, workloadTokenProvider: () => ({ workloadToken: 'parent-token', childWorkloadToken: 'child-token' }) });
+  await store.markApproved(child.checkpointId, { approval: 'proof' });
+  const approve = () => inbox.decide(child.checkpointId, { decision: 'approve' }, { name: 'Pat' }); const first = approve(); const second = approve();
+  assert.equal((await second).runOutcome, 'error'); assert.equal(handle.remainingSteps, 2, 'the running child still holds its steps');
+  finish(); assert.equal((await first).runOutcome, 'resumed');
+  assert.equal(paid, 1); assert.equal(calls, 4); assert.equal(handle.remainingSteps, 2, 'the child used all four of its steps');
+});
+
+test('a failed child returns its unused steps although a delegation it asked for is waiting for approval', async t => {
+  let nested; let runner; const url = await kognita(t, { chat: async (_body, _agent, runId) => { nested = await runner.delegate({ parentHandle: runner.getActiveRunHandle(runId), child: childOf({ agentId: 'grandchild', maxSteps: 1 }), workloadToken: 'child-token', childWorkloadToken: 'grandchild-token' }); return null; }, decide: body => body.arguments.child.agentId === 'grandchild' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'nested-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  await assert.rejects(runner.delegate({ parentHandle: handle, child: childOf({ maxSteps: 5 }), ...tokens }));
+  assert.equal(nested.status, 'suspended'); assert.equal((await store.listPending()).length, 1);
+  assert.equal(handle.remainingSteps, 4, 'one step used and one held by the nested delegation');
+});
+
+for (const [name, decision, expected] of [['denied', { outcome: 'DENY' }, 'blocked'], ['not decided', { citations: [] }, /Missing Kognita/], ['not saved', { outcome: 'HUMAN_APPROVAL', approvalId: 'child-ap' }, /disk full/]]) test(`a delegation ${name} after its parent suspended returns its steps when the parent resumes`, async t => {
+  let calls = 0; let runner; let delegation; let left;
+  const url = await kognita(t, { chat: async () => { if (++calls > 1) { left = runner.getActiveRunHandle('parent-run').remainingSteps; return done; } delegation = runner.delegate({ parentHandle: runner.getActiveRunHandle('parent-run'), child: childOf(), ...tokens }).then(result => result.status, error => error.message); return callTool(); }, decide: body => body.toolName !== 'pay' ? decision : body.approval ? { outcome: 'ALLOW' } : { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } });
+  const { runtime, dispatcher, store } = system(url); runner = new DelegationRunner({ dispatcher, runtime });
+  let release; const suspended = new Promise(resolve => { release = resolve; }); const decide = runner.decide.bind(runner); runner.decide = async (...args) => { await suspended; return decide(...args); };
+  const parent = await runtime.run(parentRun); assert.equal(parent.status, 'suspended');
+  const save = store.save.bind(store); if (name === 'not saved') store.save = async () => { throw new Error('disk full'); };
+  release(); const outcome = await delegation; store.save = save;
+  if (typeof expected === 'string') assert.equal(outcome, expected); else assert.match(outcome, expected);
+  await runtime.resumeFromCheckpoint(parent.checkpoint.checkpointId, 'proof', { workloadToken: 'parent-token' });
+  assert.equal(left, 4, 'only the parent has used steps');
+});
+
+for (const parentEnded of [false, true]) test(`a delegation approval that expires during a failed attempt returns its unused steps (${parentEnded ? 'finished' : 'active'} parent)`, async t => {
+  const expiresAt = new Date(Date.now() + 400).toISOString(); let runner; let child;
+  const url = await kognita(t, { chat: async (_body, agent) => {
+    if (agent === 'parent') { child = await runner.delegate({ parentHandle: runner.getActiveRunHandle('parent-run'), child: childOf(), ...tokens }); return done; }
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(expiresAt) - Date.now()) + 20)); return parentEnded ? callTool() : null;
+  }, decide: body => ({ outcome: 'HUMAN_APPROVAL', approvalId: `${body.toolName}-ap`, ...(body.toolName === 'pay' ? {} : { expiresAt }) }) });
+  const { runtime, dispatcher, store } = system(url); runner = new DelegationRunner({ dispatcher, runtime }); let handle;
+  if (parentEnded) { await runtime.run(parentRun); store.handoff = async () => { throw new Error('disk full'); }; }
+  else { handle = liveParent(runtime); child = await runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }); }
+  const { runId } = (await store.get(child.checkpointId)).resumePayload;
+  await assert.rejects(runner.resumeDelegation({ checkpointId: child.checkpointId, approvalId: 'agent.delegate-ap', approval: 'proof', ...tokens }), parentEnded ? /disk full/ : /gateway/);
+  assert.equal((await store.get(child.checkpointId)).status, 'expired');
+  if (parentEnded) assert.equal(runtime.settledReservations.get(runId), 2); else { assert.equal(handle.remainingSteps, 5); assert.equal(handle.reservedSteps(runId), 0); }
+});
+
+test('steps stay reserved when a child approval may be open but the store cannot be read', async t => {
+  const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } });
+  const { runtime, dispatcher, store } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const save = store.save.bind(store); store.save = async record => { await save(record); throw new Error('connection lost'); }; store.listPending = async () => { throw new Error('store unavailable'); };
+  await assert.rejects(runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }), /connection lost/);
+  assert.equal(handle.remainingSteps, 3);
+});
+
+test('a child skill that fails after its approval closed returns the steps it did not use', async t => {
+  let calls = 0; const url = await kognita(t, { chat: () => ++calls === 1 ? callTool() : null, decide: body => body.toolName === 'skill.activate' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' } : { outcome: 'ALLOW' } });
+  const { registry, skill } = payerSkill(); const { runtime, dispatcher, store } = system(url, { skillRegistry: registry }); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const child = await runner.delegate({ parentHandle: handle, child: childOf({ skill }), ...tokens });
+  await assert.rejects(runner.resumeChild({ checkpointId: child.checkpointId, childWorkloadToken: 'child-token', approvalId: 'skill-ap', approval: 'proof' }), /gateway/);
+  assert.equal((await store.get(child.checkpointId)).status, 'resumed'); assert.equal(handle.remainingSteps, 4);
+});

@@ -40,18 +40,20 @@ export class DelegationRunner {
     token({ workloadToken, tokenExpiresAt }); token({ workloadToken: credential, tokenExpiresAt: childTokenExpiresAt });
     const restricted = this.restrictedDispatcher(child);
     const runId = randomUUID(); handle.reserveSteps(child.maxSteps, runId); const lineage = freeze({ parentRunId: parent.runId, parentSessionId: parent.sessionId, parentAgentId: parent.agentId, parentDecisionId: parent.decisionId, parentEvidenceId: parent.evidenceId, delegationDepth: depth + 1, rootRunId: parent.rootRunId ?? parent.runId, rootAgentId: parent.lineage?.rootAgentId ?? parent.agentId });
+    // The parent may have suspended while Kognita was deciding, so return the steps through its reservation.
+    const release = () => this.#settleReservation(parent.runId, runId, child.maxSteps);
     let refs;
     try { refs = await this.decide(parent, child, lineage, runId, workloadToken, tokenExpiresAt); }
-    catch (error) { handle.releaseSteps(child.maxSteps, runId); throw error; }
+    catch (error) { release(); throw error; }
     if (refs.outcome === 'HUMAN_APPROVAL') {
-      if (!this.checkpointStore || !refs.approvalId) { handle.releaseSteps(child.maxSteps, runId); throw new Error('Checkpoint store and approval ID required'); }
+      if (!this.checkpointStore || !refs.approvalId) { release(); throw new Error('Checkpoint store and approval ID required'); }
       const checkpointId = randomUUID(); const now = new Date().toISOString();
       const toolArgs = this.decisionArgs(child, lineage, runId);
       try { await this.checkpointStore.save({ kind: 'delegation', checkpointId, runId: parent.runId, sessionId: parent.sessionId, agentId: parent.agentId, toolName: 'agent.delegate', toolArgs, argumentsHash: argumentsHash(toolArgs), approvalId: refs.approvalId, decisionId: refs.decisionId, evidenceId: refs.evidenceId, citations: refs.citations, expiresAt: refs.expiresAt ?? null, status: 'pending', createdAt: now, updatedAt: now, resumePayload: { kind: 'delegation', parent, child, lineage, runId, reservedSteps: child.maxSteps } }); }
-      catch (error) { if (await this.#neverSaved(checkpointId)) handle.releaseSteps(child.maxSteps, runId); throw error; }
+      catch (error) { if (await this.#neverSaved(checkpointId)) release(); throw error; }
       return { status: 'suspended', checkpointId, ...refs, lineage };
     }
-    if (refs.outcome !== 'ALLOW') { handle.releaseSteps(child.maxSteps, runId); return { status: 'blocked', ...refs, lineage }; }
+    if (refs.outcome !== 'ALLOW') { release(); return { status: 'blocked', ...refs, lineage }; }
     return this.execute(parent, child, lineage, runId, refs, credential, workloadToken, restricted);
   }
   async decide(parent, child, lineage, runId, workloadToken, tokenExpiresAt, approvalId) {
@@ -88,7 +90,12 @@ export class DelegationRunner {
     catch (error) {
       if (!settled && !close.isClosed()) {
         if (error.delegationRetryUnsafe) await close();
-        else if ((await this.checkpointStore.get(checkpointId))?.status === 'resuming') await this.checkpointStore.releaseResuming(checkpointId, error.delegationSpentSteps ? { spentSteps: spentSteps + error.delegationSpentSteps } : undefined);
+        else if ((await this.checkpointStore.get(checkpointId))?.status === 'resuming') {
+          const used = spentSteps + (error.delegationSpentSteps ?? 0);
+          const released = await this.checkpointStore.releaseResuming(checkpointId, error.delegationSpentSteps ? { spentSteps: used } : undefined);
+          // The approval expired during the attempt, so no retry can use what is left of its reservation.
+          if (released?.status === 'expired') this.releaseReservation({ ...record, resumePayload: { ...record.resumePayload, spentSteps: used } });
+        }
       }
       throw error;
     }
@@ -144,16 +151,19 @@ export class DelegationRunner {
     try { const result = await resume(); if (result.status !== 'suspended') settle(); return result; }
     catch (error) {
       const current = await this.checkpointStore.get(record.checkpointId).catch(() => null);
-      if (current && !['pending', 'approved', 'resuming'].includes(current.status) && !await this.#hasOpenApproval(childRunId)) settle();
+      // If another request claimed this approval, that one is running the child and settles it.
+      const ended = current && (current.status === 'resumed' ? runtime.claimedCheckpointId === record.checkpointId : !['pending', 'approved', 'resuming'].includes(current.status));
+      if (ended && !await this.#hasOpenApproval(childRunId)) settle();
       throw error;
     } finally { this.#releaseRuntime(runtime); }
   }
   // A store can save a child's next approval and still report an error. That approval can continue the child, so
   // its steps stay reserved. If the store cannot be read, they stay reserved too: the parent gets fewer, never more.
+  // A delegation the child asked for has its own reservation, so it does not hold the child's steps.
   async #hasOpenApproval(childRunId) {
     if (!this.checkpointStore) return false;
     const onExpire = record => { this.releaseReservation(record); if (record.kind !== 'delegation') this.runtime.dispatcher.releaseRun?.(record.runId); };
-    try { return (await this.checkpointStore.listPending({}, onExpire)).some(item => item.runId === childRunId); } catch { return true; }
+    try { return (await this.checkpointStore.listPending({}, onExpire)).some(item => item.runId === childRunId && item.kind !== 'delegation'); } catch { return true; }
   }
   #ownsLineage(lineage) {
     return lineage?.rootAgentId === this.runtime.manifest.agentId || lineage?.parentAgentId === this.runtime.manifest.agentId;
