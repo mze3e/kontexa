@@ -99,24 +99,30 @@ export class GovernedRuntime {
       throw new Error('Checkpoint expired');
     }
     const continuation = record?.resumePayload?.continuation;
+    if (continuation && this.getActiveRunHandle(continuation.runId)) throw new Error('Run already active');
     const activated = await this.skillRegistry.resumeActivation(checkpointId, { checkpointStore: this.checkpointStore, approvalAdapter: this.approvalAdapter, workloadToken: options.workloadToken, approval, complete: !continuation });
     if (!continuation) return activated;
-    let toolRan = false;
+    let toolRan = false; let closed = false;
     const runId = continuation.runId;
-    const unsubscribe = this.events.subscribe(item => { if (item?.runId === runId && (item?.type === 'TOOL_CALL_START' || item?.type === 'TOOL_CALL_END')) toolRan = true; });
+    // Close the approval before the first tool or nested approval, so a crash or a failed write
+    // cannot leave a checkpoint that recovers and runs the same tool again.
+    const close = async () => { if (closed) return; await this.checkpointStore.markResumed(checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId }); closed = true; };
+    this.toolGuards ??= new Map(); this.toolGuards.set(runId, close);
+    this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, close);
+    const unsubscribe = this.events.subscribe(item => { if (item?.runId === runId && item?.type === 'TOOL_CALL_END') toolRan = true; });
     try {
       const result = await this.#executeRun({ ...continuation, workloadToken: options.workloadToken, skill: { name: activated.skill.name, version: activated.skill.version, sha256: activated.skill.sha256 } }, activated);
-      await this.checkpointStore.markResumed(checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId });
+      await close();
       return result;
     } catch (error) {
       if (toolRan) {
-        try { await this.checkpointStore.markResumed(checkpointId, { decisionId: activated.decisionId, evidenceId: activated.evidenceId }); } catch { /* a tool already ran; do not reopen the approval */ }
-      } else {
+        try { await close(); } catch { /* a tool already ran; do not reopen the approval */ }
+      } else if (!closed) {
         const current = await this.checkpointStore.get(checkpointId);
         if (current?.status === 'resuming') await this.checkpointStore.releaseResuming(checkpointId);
       }
       throw error;
-    } finally { unsubscribe(); }
+    } finally { unsubscribe(); if (this.toolGuards.get(runId) === close) this.toolGuards.delete(runId); if (this.suspensionGuards.get(runId) === close) this.suspensionGuards.delete(runId); }
   }
   async resumeFromCheckpoint(checkpointId, approvalTokenOrVerification, options = {}) {
     if (!this.checkpointStore) throw new Error('Checkpoint store is required');

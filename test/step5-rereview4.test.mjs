@@ -390,7 +390,9 @@ test('blocker 1: a skill payment is not reopened when the checkpoint write fails
   const suspended = await runtime.run({ messages: [], model: 'm', runId: 'skill-run', workloadToken: 'tok', purpose: 'research', skill: { name: 'sample', version: '1.0.0', sha256 }, profileHash: profile.profileHash });
   const id = suspended.checkpointId ?? suspended.checkpoint?.checkpointId;
   await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof', { workloadToken: 'tok' }));
+  assert.equal(payments, 0, 'the approval must be closed before the payment runs');
   store.markResumed = original;
+  assert.equal((await runtime.resumeFromCheckpoint(id, 'proof', { workloadToken: 'tok' })).status, 'finished');
   await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof', { workloadToken: 'tok' }));
   assert.equal(payments, 1);
 });

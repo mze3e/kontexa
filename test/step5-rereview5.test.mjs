@@ -648,3 +648,35 @@ test('resumeTrigger refuses a duplicate resume when the dedup store already reco
   await assert.rejects(runnerB.resumeTrigger(pending.checkpointId, { workloadToken: 'valid', approval: 'proof' }), /already ran/);
   assert.equal(payments, 1);
 });
+
+for (const payOutcome of ['ALLOW', 'HUMAN_APPROVAL']) test(`one skill approval is used once after a crash and recovery (pay ${payOutcome})`, async t => {
+  let payments = 0; let approvals = 0; let crash = true;
+  const url = await listen(t, async (req, res) => {
+    const body = await read(req);
+    if (req.url.includes('/chat/')) return json(res, { ...refs, choices: [{ message: (body.messages ?? []).some(message => message.role === 'tool') ? { role: 'assistant', content: 'done' } : { role: 'assistant', tool_calls: [{ id: 'c', function: { name: 'pay', arguments: '{}' } }] } }] });
+    if (body.toolName === 'skill.activate') return json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'skill-ap' });
+    if (payOutcome === 'HUMAN_APPROVAL') return json(res, { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++approvals}` });
+    json(res, { ...refs, outcome: 'ALLOW' });
+  });
+  const store = new InMemoryCheckpointStore(); const registry = new SkillRegistry();
+  const manifest = { name: 'payer', version: '1.0.0', instructions: 'Pay', declaredTools: ['pay'], declaredPermissions: { purpose: 'research', scopes: [], entitlements: [] } };
+  const sha256 = computeSkillHash(manifest); registry.register({ ...manifest, sha256 });
+  let stopped; const crashed = new Promise(resolve => { stopped = resolve; });
+  const hang = () => { crash = false; stopped(); return new Promise(() => {}); };
+  // Each call builds a fresh runtime, as a restarted process would.
+  const start = () => {
+    const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+    dispatcher.register('pay', () => { payments++; return crash ? hang() : { paid: true }; }, profile.profileHash);
+    return new GovernedRuntime({ manifest: { agentId: 'a', useCase: 'research', authorityLevel: 'Suggest', stepCap: 3 }, gateway: new KognitaGatewayClient({ gatewayUrl: url }), dispatcher, skillRegistry: registry, checkpointStore: store, approvalAdapter: { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) } });
+  };
+  const { checkpointId } = await start().run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research', skill: { name: 'payer', version: '1.0.0', sha256 }, profileHash: profile.profileHash });
+  const save = store.save.bind(store);
+  if (payOutcome === 'HUMAN_APPROVAL') store.save = async record => { await save(record); return crash ? hang() : record; };
+  start().resumeSkill(checkpointId, 'proof', { workloadToken: 'tok' }).catch(() => {});
+  await crashed;
+  await store.recoverResuming(checkpointId, 0).catch(() => {});
+  await start().resumeSkill(checkpointId, 'proof', { workloadToken: 'tok' }).catch(() => {});
+  assert.equal(payments, payOutcome === 'ALLOW' ? 1 : 0);
+  assert.equal(approvals, payOutcome === 'ALLOW' ? 0 : 1);
+  assert.equal((await store.listPending()).length, payOutcome === 'ALLOW' ? 0 : 1);
+});
