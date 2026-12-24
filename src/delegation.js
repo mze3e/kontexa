@@ -49,7 +49,7 @@ export class DelegationRunner {
       if (!this.checkpointStore || !refs.approvalId) { release(); throw new Error('Checkpoint store and approval ID required'); }
       const checkpointId = randomUUID(); const now = new Date().toISOString();
       const toolArgs = this.decisionArgs(child, lineage, runId);
-      try { await this.checkpointStore.save({ kind: 'delegation', checkpointId, runId: parent.runId, sessionId: parent.sessionId, agentId: parent.agentId, toolName: 'agent.delegate', toolArgs, argumentsHash: argumentsHash(toolArgs), approvalId: refs.approvalId, decisionId: refs.decisionId, evidenceId: refs.evidenceId, citations: refs.citations, expiresAt: refs.expiresAt ?? null, status: 'pending', createdAt: now, updatedAt: now, resumePayload: { kind: 'delegation', parent, child, lineage, runId, reservedSteps: child.maxSteps } }); }
+      try { await this.checkpointStore.save({ kind: 'delegation', checkpointId, runId: parent.runId, sessionId: parent.sessionId, agentId: parent.agentId, toolName: 'agent.delegate', toolArgs, argumentsHash: argumentsHash(toolArgs), approvalId: refs.approvalId, decisionId: refs.decisionId, evidenceId: refs.evidenceId, citations: refs.citations, evolveLevel: this.runtime.manifest.authorityLevel, evolveWording: refs.evolveBoundary, expiresAt: refs.expiresAt ?? null, status: 'pending', createdAt: now, updatedAt: now, resumePayload: { kind: 'delegation', parent, child, lineage, runId, reservedSteps: child.maxSteps } }); }
       catch (error) { if (await this.#neverSaved(checkpointId)) release(); throw error; }
       return { status: 'suspended', checkpointId, ...refs, lineage };
     }

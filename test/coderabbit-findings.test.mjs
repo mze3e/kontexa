@@ -997,3 +997,32 @@ test('a late trigger approval does not start a routine that another process star
   trigger = 'ALLOW'; let stopped; const stop = new Promise(resolve => { stopped = resolve; }); const store = Object.create(base); store.save = async record => { await base.save(record); stopped(); return new Promise(() => {}); }; const other = start(store); await age(other); fire(other).catch(() => {}); await stop;
   wake(); const late = await first; await assert.rejects(start(base).resumeTrigger(late.checkpointId, { workloadToken: 'tok', approval: 'proof' }), /already ran/); assert.equal(asked, 1); assert.deepEqual((await base.listPending()).map(item => item.toolName), ['pay']);
 });
+
+// Findings from the cumulative review of 713f817.
+for (const crash of [false, true]) test(`a late trigger approval still starts the routine when the new claim names no approval yet${crash ? ', also when that process stops' : ''}`, async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'adopt-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json'); let paid = 0;
+  const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'routine.trigger' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'trigger-ap' } : { outcome: 'ALLOW' } });
+  const base = new InMemoryCheckpointStore(); const start = store => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store, pay: () => { paid++; return 'paid'; } }).runner({ dedupFilePath }); const fire = runner => runner.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  let paused; const pausing = new Promise(resolve => { paused = resolve; }); let wake; const awake = new Promise(resolve => { wake = resolve; }); const slow = Object.create(base); slow.save = async record => { paused(); await awake; return base.save(record); }; const first = fire(start(slow)); await pausing;
+  // The other process has claimed the trigger, and looks for an open approval just after the paused one saved its own.
+  let lists = 0; let stopped; const stop = new Promise(resolve => { stopped = resolve; }); const store = Object.create(base); store.listPending = async (...args) => { if (++lists === 2) { wake(); await first; if (crash) { stopped(); return new Promise(() => {}); } } return base.listPending(...args); };
+  const other = start(store); await age(other); const second = fire(other); await (crash ? stop : second); const { checkpointId } = await first; if (!crash) assert.equal((await second).checkpointId, checkpointId);
+  assert.equal((await start(base).resumeTrigger(checkpointId, { workloadToken: 'tok', approval: 'proof' })).status, 'fired'); assert.equal(paid, 1); assert.equal((await fire(start(base))).status, 'blocked'); assert.equal(paid, 1);
+});
+
+test('taking over a trigger works with a store that insists on every required checkpoint field', async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'fields-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json');
+  const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : { outcome: 'ALLOW' } }); const base = new InMemoryCheckpointStore(); const strict = Object.create(base);
+  strict.save = async record => { for (const key of ['checkpointId', 'runId', 'sessionId', 'agentId', 'approvalId', 'decisionId', 'evidenceId', 'toolName', 'evolveLevel', 'evolveWording', 'status', 'createdAt', 'updatedAt']) assert.equal(typeof record[key], 'string', key); return base.save(record); };
+  const start = store => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store }).runner({ dedupFilePath }); const fire = runner => runner.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  let stopped; const stop = new Promise(resolve => { stopped = resolve; }); const dying = Object.create(strict); dying.save = () => { stopped(); return new Promise(() => {}); }; fire(start(dying)).catch(() => {}); await stop;
+  const next = start(strict); await age(next); assert.equal((await fire(next)).status, 'suspended'); assert.equal((await base.listPending()).length, 1);
+});
+
+test('inbox cards for skills, routines and delegations carry the EVOLVE wording and level', async t => {
+  let ask; const url = await kognita(t, { decide: body => body.toolName === ask ? { outcome: 'HUMAN_APPROVAL', approvalId: 'ap' } : { outcome: 'ALLOW' } }); const { registry, skill } = payerSkill();
+  const card = async (toolName, start) => { ask = toolName; const { runtime, dispatcher, store } = system(url, { skillRegistry: registry }); await start(runtime, dispatcher, store); const [item] = await new ApprovalInbox({ checkpointStore: store, approvalAdapter: adapter, runtime }).list(); assert.deepEqual([item.toolName, item.evolveWording, item.evolveLevel], [toolName, 'Ask first', 'Act with approval']); };
+  await card('skill.activate', runtime => runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research', skill }));
+  await card('agent.delegate', (runtime, dispatcher) => new DelegationRunner({ dispatcher, runtime }).delegate({ parentHandle: liveParent(runtime), child: childOf(), ...tokens }));
+  await card('routine.trigger', (runtime, dispatcher, store) => { const routines = new RoutineRegistry(); routines.register({ ...minute, trigger: { type: 'event', eventName: 'go', schema: {} } }); return new RoutineRunner({ registry: routines, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter }).fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' }); });
+});

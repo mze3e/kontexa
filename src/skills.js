@@ -30,7 +30,7 @@ export class SkillRegistry {
       const checkpointId = randomUUID(); const createdAt = new Date().toISOString();
       const { workloadToken, tokenExpiresAt, ...safeContext } = context;
       const args = { name, version, sha256: skill.sha256 };
-      await checkpointStore.save({ checkpointId, runId: context.runId, sessionId: context.sessionId ?? context.runId, agentId: context.agentId, ...governance, toolName: 'skill.activate', toolArgs: args, argumentsHash: argumentsHash(args), citations: governance.citations, status: 'pending', createdAt, updatedAt: createdAt, expiresAt: governance.expiresAt ?? null, resumePayload: { kind: 'skill', context: safeContext, allowedTools, ...(continuation ? { continuation } : {}) } });
+      await checkpointStore.save({ checkpointId, runId: context.runId, sessionId: context.sessionId ?? context.runId, agentId: context.agentId, ...governance, toolName: 'skill.activate', toolArgs: args, argumentsHash: argumentsHash(args), citations: governance.citations, evolveWording: governance.evolveBoundary, status: 'pending', createdAt, updatedAt: createdAt, expiresAt: governance.expiresAt ?? null, resumePayload: { kind: 'skill', context: safeContext, allowedTools, ...(continuation ? { continuation } : {}) } });
       return { status: 'suspended', checkpointId, ...governance };
     }
     return governance.outcome === 'ALLOW' ? { status: 'activated', skill, ...governance } : { status: governance.outcome === 'HUMAN_APPROVAL' ? 'suspended' : 'blocked', ...governance };
