@@ -966,3 +966,34 @@ test('a run does not call a tool outside its allowlist', async t => {
   let paid = 0; const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool() }); const { runtime } = system(url, { pay: () => { paid++; return 'paid'; } });
   await assert.rejects(runtime.run({ messages: [], model: 'm', allowedTools: [] }), /Tool outside run allowlist/); assert.equal(paid, 0);
 });
+
+// Findings from the cumulative review of 2a79fa2: a process that took over a trigger could still meet the approval of the paused one.
+for (const [name, trigger, stores, then] of [['stops right after saving it', 'ALLOW', 'atomic', 'stop'], ['can no longer write its claim', 'ALLOW', 'atomic', 'fail'], ['uses a store without handoff', 'HUMAN_APPROVAL', 'nohandoff'], ['uses a separate store for triggers', 'HUMAN_APPROVAL', 'separate']]) test(`a paused process cannot save its approval after another one took over the trigger, also when it ${name}`, async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'replaced-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json'); let asked = 0; let paid = 0;
+  const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.approval || (body.toolName !== 'pay' && trigger === 'ALLOW') ? { outcome: 'ALLOW' } : { outcome: 'HUMAN_APPROVAL', approvalId: `ap-${++asked}` } });
+  const base = new InMemoryCheckpointStore(); const triggers = stores === 'separate' ? new InMemoryCheckpointStore() : base; let paused; const pausing = new Promise(resolve => { paused = resolve; }); let wake; const awake = new Promise(resolve => { wake = resolve; }); let stopped; const stop = new Promise(resolve => { stopped = resolve; }); let slow;
+  const start = pause => { const store = Object.create(base); if (stores === 'nohandoff') store.handoff = undefined; if (pause) store.save = async record => { if (record.toolName !== 'pay') return base.save(record); paused(); await awake; await base.save(record); if (then === 'stop') { stopped('stopped'); return new Promise(() => {}); } if (then === 'fail') slow.dedupStore.locked = async () => { throw new Error('disk full'); }; return record; };
+    const { runtime, runner } = routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store, pay: () => { paid++; return 'paid'; } }); const routines = runner({ dedupFilePath, checkpointStore: triggers === base ? store : triggers });
+    return { routines, fire: () => routines.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' }), use: item => item.toolName === 'routine.trigger' ? routines.resumeTrigger(item.checkpointId, { workloadToken: 'tok', approval: 'proof' }) : runtime.resumeFromCheckpoint(item.checkpointId, 'proof', { workloadToken: 'tok' }) }; };
+  const open = async () => [...await base.listPending(), ...(triggers === base ? [] : await triggers.listPending())]; const first = start(true); slow = first.routines; const next = start(false);
+  const running = first.fire().then(async result => trigger === 'ALLOW' ? result : first.use((await open())[0])); running.catch(() => {}); await pausing; await age(next.routines); assert.equal((await next.fire()).status, 'suspended');
+  wake(); assert.notEqual((await Promise.race([running, stop])).status, 'suspended');
+  for (let items; (items = await open()).length;) { assert.equal(items.length, 1, 'one approval is open'); await next.use(items[0]); }
+  assert.equal(paid, 1); assert.equal((await next.fire()).status, 'blocked'); assert.equal((await open()).length, 0);
+});
+
+test('a second delivery does not disturb a live process that is about to save its approval', async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'live-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json');
+  const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-1' } : { outcome: 'ALLOW' } }); const base = new InMemoryCheckpointStore(); let paused; const pausing = new Promise(resolve => { paused = resolve; }); let wake; const awake = new Promise(resolve => { wake = resolve; });
+  const store = Object.create(base); store.save = async record => { paused(); await awake; return base.save(record); }; const fire = item => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store: item }).runner({ dedupFilePath }).fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  const first = fire(store); await pausing; assert.equal((await fire(base)).status, 'blocked'); wake(); assert.equal((await first).status, 'suspended'); assert.equal((await base.listPending()).length, 1);
+});
+
+test('a late trigger approval does not start a routine that another process started without one', async t => {
+  stoppable(t); const dir = await mkdtemp(join(tmpdir(), 'late-')); t.after(() => rm(dir, { recursive: true, force: true })); const dedupFilePath = join(dir, 'd.json'); let trigger = 'HUMAN_APPROVAL'; let asked = 0;
+  const url = await kognita(t, { chat: () => callTool(), decide: body => body.toolName === 'pay' ? { outcome: 'HUMAN_APPROVAL', approvalId: `pay-${++asked}` } : { outcome: trigger, approvalId: 'trigger-1' } }); const base = new InMemoryCheckpointStore(); const start = store => routineSystem(url, { type: 'event', eventName: 'go', schema: {} }, { store }).runner({ dedupFilePath }); const fire = runner => runner.fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' });
+  let paused; const pausing = new Promise(resolve => { paused = resolve; }); let wake; const awake = new Promise(resolve => { wake = resolve; }); const slow = Object.create(base); slow.save = async record => { paused(); await awake; return base.save(record); }; const first = fire(start(slow)); await pausing;
+  // Kognita now allows the trigger, and the other process stops just after it saved the payment approval.
+  trigger = 'ALLOW'; let stopped; const stop = new Promise(resolve => { stopped = resolve; }); const store = Object.create(base); store.save = async record => { await base.save(record); stopped(); return new Promise(() => {}); }; const other = start(store); await age(other); fire(other).catch(() => {}); await stop;
+  wake(); const late = await first; await assert.rejects(start(base).resumeTrigger(late.checkpointId, { workloadToken: 'tok', approval: 'proof' }), /already ran/); assert.equal(asked, 1); assert.deepEqual((await base.listPending()).map(item => item.toolName), ['pay']);
+});

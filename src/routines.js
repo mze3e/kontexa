@@ -24,6 +24,7 @@ function openResult(base, refs, open, routineHash) {
   const result = { ...base, ...refs, status: 'suspended', checkpointId: open.checkpointId, approvalId: open.approvalId, decisionId: open.decisionId, evidenceId: open.evidenceId, citations: open.citations ?? [] };
   return open.toolName === 'routine.trigger' && open.toolArgs?.routineHash !== routineHash ? { ...result, status: 'blocked', reason: 'Open approval belongs to an earlier routine definition' } : result;
 }
+const REPLACED = 'routine.replaced';
 export class RoutineRunner {
   #firings = new Map();
   #lastSlot = new Map();
@@ -146,7 +147,18 @@ export class RoutineRunner {
   // the trigger stays closed.
   async #savedApproval(asked) {
     if (!asked) return null;
-    try { return await this.runtime.checkpointStore.get(asked); } catch { return {}; }
+    try { const saved = await this.runtime.checkpointStore.get(asked); return saved?.toolName === REPLACED ? null : saved; } catch { return {}; }
+  }
+  // Before a trigger is taken over, a closed record takes the ID of an approval that was recorded but never saved. A store
+  // refuses a second save of an ID, so a process that was only paused cannot save that approval later. Returns false if
+  // it was saved after all, or if the store cannot be used.
+  async #replaceUnsaved(asked) {
+    if (!asked) return true;
+    try {
+      const { checkpointStore } = this.runtime; const existing = await checkpointStore.get(asked); if (existing) return existing.toolName === REPLACED;
+      const now = new Date().toISOString(); const { agentId } = this.runtime.manifest;
+      await checkpointStore.save({ checkpointId: asked, runId: asked, sessionId: asked, agentId, toolName: REPLACED, status: 'cancelled', createdAt: now, updatedAt: now, expiresAt: null, resolution: {} }); return true;
+    } catch { return false; }
   }
   // The inbox resumes a run's later approvals through the runtime, so follow the run to the one that is open now.
   async #liveApproval(checkpointId, listed) {
@@ -165,9 +177,11 @@ export class RoutineRunner {
     const scheduledMs = scheduledAt ? Date.parse(scheduledAt) : undefined;
     if (this.dedupStore) {
       const nonce = randomUUID();
-      const next = await this.dedupStore.locked(store => store.items[key]?.nextCheckpointId ?? null);
-      if (await this.#savedApproval(next)) return { ...base, status: 'blocked', decisionId: null, evidenceId: null, citations: [], reason: 'Duplicate trigger' };
-      const claimed = await this.dedupStore.locked(store => { const existing = store.items[key]; if (existing?.toolRan || (existing?.nextCheckpointId ?? null) !== next) return false; if (existing?.state === 'claimed' && Date.now() - Date.parse(existing.claimedAt ?? 0) > 30000) existing.state = 'retryable'; if (existing && existing.state !== 'retryable') return false; store.items[key] = { state: 'claimed', claimedAt: new Date().toISOString(), nonce, toolRan: false, ...(scheduledAt ? { scheduledAt, slotStart, routineId: routine.routineId } : {}) }; if (slotStart !== undefined) store.items[`last:${routine.routineId}`] = { slot: slotStart, scheduledAt: scheduledMs, at: scheduledMs }; return nonce; }, true);
+      const stale = item => item?.state === 'claimed' && Date.now() - Date.parse(item.claimedAt ?? 0) > 30000;
+      const held = await this.dedupStore.locked(store => store.items[key] ?? null); const next = held?.nextCheckpointId ?? null;
+      // A live claim may be about to save its approval, so only a trigger that can be taken over gets this far.
+      if (held && (held.toolRan || (held.state !== 'retryable' && !stale(held))) || !await this.#replaceUnsaved(next)) return { ...base, status: 'blocked', decisionId: null, evidenceId: null, citations: [], reason: 'Duplicate trigger' };
+      const claimed = await this.dedupStore.locked(store => { const existing = store.items[key]; if (existing?.toolRan || (existing?.nextCheckpointId ?? null) !== next) return false; if (stale(existing)) existing.state = 'retryable'; if (existing && existing.state !== 'retryable') return false; store.items[key] = { state: 'claimed', claimedAt: new Date().toISOString(), nonce, toolRan: false, ...(scheduledAt ? { scheduledAt, slotStart, routineId: routine.routineId } : {}) }; if (slotStart !== undefined) store.items[`last:${routine.routineId}`] = { slot: slotStart, scheduledAt: scheduledMs, at: scheduledMs }; return nonce; }, true);
       if (claimed) this.#claimNonces.set(key, claimed);
       if (!claimed) return { ...base, status: 'blocked', decisionId: null, evidenceId: null, citations: [], reason: 'Duplicate trigger' };
     }
@@ -267,7 +281,7 @@ export class RoutineRunner {
     if (prior && (prior.status === 'fired' || (prior.status === 'failed' && prior.retryable === false) || (prior.status === 'suspended' && prior.checkpointId !== checkpointId))) { executionSettled = true; throw new Error('Routine already ran or execution completed'); }
     if (this.dedupStore) {
       const nonce = randomUUID();
-      const claimed = await this.dedupStore.locked(store => { const existing = store.items[idempotencyKey]; if (existing?.toolRan || existing?.state === 'completed' || (existing?.state === 'suspended' && existing.checkpointId !== checkpointId) || (existing?.checkpointId ?? checkpointId) !== checkpointId) return false; store.items[idempotencyKey] = { ...(existing ?? {}), state: 'claimed', claimedAt: new Date().toISOString(), nonce, toolRan: false }; return nonce; }, true);
+      const claimed = await this.dedupStore.locked(store => { const existing = store.items[idempotencyKey]; if (existing?.toolRan || existing?.state === 'completed' || (existing && existing.checkpointId !== checkpointId)) return false; store.items[idempotencyKey] = { ...(existing ?? {}), state: 'claimed', claimedAt: new Date().toISOString(), nonce, toolRan: false }; return nonce; }, true);
       if (!claimed) { executionSettled = true; throw new Error('Routine tool already ran or execution completed'); }
       this.#claimNonces.set(idempotencyKey, claimed);
     }
