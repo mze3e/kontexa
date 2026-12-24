@@ -23,3 +23,7 @@ export * from './secrets.js';
 export * from './tools.js';
 
 export * from './kognos.js';
+
+export * from './skills.js';
+export * from './routines.js';
+export * from './delegation.js';

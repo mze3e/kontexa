@@ -14,5 +14,7 @@ export declare class KognosClient {
   call(toolName: FirmBrainTool, args: Record<string, unknown>, context: KognosContext, approval?: ApprovalDecision): Promise<ToolResult>;
   register(): void;
   proposeMemory(kind: string, payload: Record<string, unknown>, context: KognosContext, approval?: ApprovalDecision): Promise<ToolResult>;
+  releaseRun(runId: string): void;
+  holdRun(runId: string, agentId: string, principalId?: string): void;
 }
 export declare function registerKognosTools(dispatcher: GovernedToolDispatcher, options: KognosOptions): ToolDefinition[];

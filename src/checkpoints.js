@@ -7,19 +7,46 @@ function transition(items, id, status, resolution) {
   const item = items[id];
   if (!item || !((status === 'approved' && item.status === 'pending') || (status === 'resuming' && ['pending', 'approved'].includes(item.status)) || (status === 'resumed' && item.status === 'resuming') || (['denied', 'expired', 'cancelled'].includes(status) && ['pending', 'approved'].includes(item.status)))) throw new Error('Checkpoint state conflict');
   if (status === 'resuming' && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) throw new Error('Checkpoint expired');
-  item.status = status; if (status === 'resuming') item.claimedAt = new Date().toISOString(); if (['resumed', 'denied', 'expired', 'cancelled'].includes(status)) { delete item.toolArgs; delete item.resumePayload; } item.updatedAt = new Date().toISOString(); item.resolution = copy(resolution);
+  item.status = status; if (status === 'resuming') item.claimedAt = new Date().toISOString(); if (['resumed', 'denied', 'expired', 'cancelled'].includes(status)) { if (item.resumePayload?.spentSteps) item.spentSteps = item.resumePayload.spentSteps; delete item.toolArgs; delete item.resumePayload; delete item.child; delete item.parent; delete item.lineage; } item.updatedAt = new Date().toISOString(); item.resolution = copy(resolution);
   return copy(item);
+}
+function notifyExpired(records, onExpire) {
+  let failure;
+  for (const record of records) try { onExpire?.(record); } catch (error) { failure ??= error; }
+  if (failure) throw failure;
+}
+// A failed attempt can use steps after a record was read, and a closed record keeps only their count.
+export function withSpentSteps(record, current) {
+  const spentSteps = current?.resumePayload?.spentSteps ?? current?.spentSteps;
+  return spentSteps && record?.resumePayload ? { ...record, resumePayload: { ...record.resumePayload, spentSteps } } : record;
+}
+// Closes a claimed approval at most once. A successor approval is saved in the same store write that
+// closes the claim, so a failed save keeps the claim open and a crash never leaves both approvals live.
+export function approvalCloser(store, checkpointId, resolution) {
+  let closed = false; let handoffFailed = false;
+  const close = async successor => {
+    if (successor && !closed && typeof store.handoff === 'function') {
+      try { await store.handoff(checkpointId, resolution, successor); closed = true; } catch (error) { handoffFailed = true; throw error; }
+      return;
+    }
+    if (!closed) { await store.markResumed(checkpointId, resolution); closed = true; }
+    if (successor) await store.save(successor);
+  };
+  close.isClosed = () => closed; close.handoffFailed = () => handoffFailed;
+  return close;
 }
 export class InMemoryCheckpointStore {
   constructor() { this.items = Object.create(null); }
   async save(checkpoint) { if (!checkpoint?.checkpointId || this.items[checkpoint.checkpointId]) throw new Error('Invalid or duplicate checkpoint'); this.items[checkpoint.checkpointId] = copy(checkpoint); return copy(checkpoint); }
   async get(id) { return copy(this.items[id] ?? null); }
   async findByApprovalId(id) { const matches = Object.values(this.items).filter(item => String(item.approvalId) === String(id)); return copy(matches.find(item => ['pending', 'approved', 'resuming'].includes(item.status)) ?? matches[0] ?? null); }
-  async listPending(filter = {}) { for (const item of Object.values(this.items)) if (['pending', 'approved'].includes(item.status) && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) transition(this.items, item.checkpointId, 'expired', {}); return copy(Object.values(this.items).filter(item => ['pending', 'approved'].includes(item.status) && Object.entries(filter).every(([key, value]) => item[key] === value))); }
-  async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
+  async listPending(filter = {}, onExpire) { const expiredRecords = []; for (const item of Object.values(this.items)) if (['pending', 'approved'].includes(item.status) && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) { const expired = copy(item); transition(this.items, item.checkpointId, 'expired', {}); expiredRecords.push(expired); } notifyExpired(expiredRecords, onExpire); return copy(Object.values(this.items).filter(item => ['pending', 'approved'].includes(item.status) && Object.entries(filter).every(([key, value]) => item[key] === value))); }
+  async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); if (item.kind === 'delegation' || (item.resumePayload?.kind === 'skill' && item.resumePayload.context?.lineage)) return transition(this.items, id, 'resumed', {}); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
+  async releaseResuming(id, { spentSteps } = {}) { const item = this.items[id]; if (!item || item.status !== 'resuming') throw new Error('Checkpoint state conflict'); item.status = 'approved'; if (spentSteps !== undefined && item.resumePayload) item.resumePayload.spentSteps = spentSteps; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async markApproved(id, resolution) { return transition(this.items, id, 'approved', resolution); }
-  async claimResuming(id) { return transition(this.items, id, 'resuming', {}); }
+  async claimResuming(id) { return transition(this.items, id, 'resuming', this.items[id]?.resolution ?? {}); }
   async markResumed(id, resolution) { return transition(this.items, id, 'resumed', resolution); }
+  async handoff(id, resolution, successor) { const previous = copy(this.items[id]); transition(this.items, id, 'resumed', resolution); try { return await this.save(successor); } catch (error) { this.items[id] = previous; throw error; } }
   async markClosed(id, status, resolution) { if (!['denied', 'expired', 'cancelled'].includes(status)) throw new Error('Invalid closed status'); return transition(this.items, id, status, resolution); }
 }
 export class FileCheckpointStore {
@@ -43,10 +70,12 @@ export class FileCheckpointStore {
   save(value) { return this.locked(s => s.save(value), true); }
   get(id) { return this.locked(s => s.get(id)); }
   findByApprovalId(id) { return this.locked(s => s.findByApprovalId(id)); }
-  listPending(filter) { return this.locked(s => s.listPending(filter), true); }
+  async listPending(filter, onExpire) { const expired = []; const pending = await this.locked(s => s.listPending(filter, record => expired.push(record)), true); notifyExpired(expired, onExpire); return pending; }
   recoverResuming(id, staleMs) { return this.locked(s => s.recoverResuming(id, staleMs), true); }
+  releaseResuming(id, options) { return this.locked(s => s.releaseResuming(id, options), true); }
   markApproved(id, resolution) { return this.locked(s => s.markApproved(id, resolution), true); }
   claimResuming(id) { return this.locked(s => s.claimResuming(id), true); }
   markResumed(id, resolution) { return this.locked(s => s.markResumed(id, resolution), true); }
+  handoff(id, resolution, successor) { return this.locked(s => s.handoff(id, resolution, successor), true); }
   markClosed(id, status, resolution) { return this.locked(s => s.markClosed(id, status, resolution), true); }
 }
