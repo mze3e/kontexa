@@ -321,6 +321,6 @@ test('runners check their stores and keep their approvals', async t => {
 test('a store of your own may hold the approvals of runs kept in a file', async t => {
   const folder = await mkdtemp(join(tmpdir(), 'kontexa-local-')); const inner = new k.InMemoryCheckpointStore();
   const own = new Proxy({}, { get: (_target, name) => typeof inner[name] === 'function' ? inner[name].bind(inner) : undefined });
-  const { runtime, dispatcher } = await alone(t, [], {}); const store = new k.FileCheckpointStore(join(folder, 'runs.json'));
-  assert(new k.GovernedRuntime({ manifest, gateway: runtime.gateway, dispatcher, checkpointStore: store, approvalAdapter: new k.LocalApprovals({ store: own }) }));
+  const checkpointStore = new k.FileCheckpointStore(join(folder, 'runs.json'));
+  assert((await alone(t, [], { approvals: new k.LocalApprovals({ store: own }) }, { checkpointStore })).runtime);
 });
