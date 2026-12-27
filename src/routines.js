@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { checkApprovals, decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
+import { checkApprovals, checkStores, keepApprovals, decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
 import { FileCheckpointStore, approvalCloser } from './checkpoints.js';
 import { rejectCredentials } from './common.js';
 import { argumentsHash } from './dispatcher.js';
@@ -40,6 +40,7 @@ export class RoutineRunner {
     sameMode(runtime, dispatcher);
     if (runtime.mode === 'local') approvalAdapter ??= runtime.approvalAdapter;
     Object.assign(this, { registry, skills, dispatcher, runtime, checkpointStore, approvalAdapter: checkApprovals(runtime.mode, runtime.dispatcher.approvals, approvalAdapter), now });
+    checkStores(runtime.mode, checkpointStore, this.approvalAdapter); keepApprovals(this, runtime.mode);
     if (dedupFilePath !== undefined) this.dedupStore = new FileCheckpointStore(dedupFilePath);
   }
   #validateRoutine(routine) {

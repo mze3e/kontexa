@@ -278,7 +278,7 @@ test('approval stores must be separate and last as long as the runs', async t =>
 test('an approver needs a name of their own, and anyone can finish an answer', async () => {
   const approvals = new k.LocalApprovals(); const binding = { decisionId: 'd', evidenceId: 'e', runId: 'r', agentId: 'agent', toolName: 't', argumentsHash: 'h' };
   const { approvalId } = await approvals.open(binding); const answer = (approver, decision = 'approve') => approvals.decide({ ...binding, approvalId, approver, decision });
-  for (const name of ['agent', 'agent ', ' Agent', '\uff41gent']) await assert.rejects(answer(name), /named person/);
+  for (const name of ['agent', 'agent ', ' Agent', '\uff41gent', 'agent\u200b', 'a\u00adgent', '\u200b']) await assert.rejects(answer(name), /named person/);
   await answer('Dana'); assert.equal((await answer('Lee')).approver, 'Dana'); await assert.rejects(answer('Lee', 'deny'), /already decided/);
 });
 
@@ -296,4 +296,24 @@ test('outcomes that are not a list stop the call', async t => {
   const kognita = await serve(t, () => [200, { outcome: 'ALLOW', outcomes: 'ALLOW', decisionId: 'd', evidenceId: 'e', citations: ['c'] }]);
   const dispatcher = new k.GovernedToolDispatcher({ proxyUrl: kognita.url }); dispatcher.register('send', () => assert.fail('must not run'));
   await assert.rejects(dispatcher.dispatch({ toolName: 'send', args: {}, context: { runId: 'r', agentId: 'agent' } }));
+});
+
+test('any tool result a run could carry before still finishes a local run', async t => {
+  const odd = [/(?<y>\d+)/.exec('2026').groups, Object.assign(Object.create(null), { a: '1' }), { toString: 1 }, { evidenceId: { toString: 1 }, citations: ['kept'] }, { s: Symbol('x') }, '', null, undefined];
+  const { model, dispatcher, runtime } = await alone(t, odd.map(() => calls(['read', {}])), { alwaysDo: ['read'] }); let n = 0; dispatcher.register('read', () => odd[n++]);
+  const long = new k.GovernedRuntime({ manifest: { ...manifest, stepCap: 20 }, gateway: runtime.gateway, dispatcher });
+  assert.equal((await long.run(input)).status, 'finished');
+  assert.deepEqual(model.seen.at(-1).body.messages.filter(message => message.role === 'tool').map(message => message.content), ['{"y":"2026"}', '{"a":"1"}', '{"toString":1}', '{"evidenceId":{"toString":1},"citations":["kept"]}', '{}', '""', 'null', 'null']);
+});
+
+test('references inside text do not reach the model either', async t => {
+  const { model, dispatcher, runtime } = await alone(t, [calls(['read', {}])], { alwaysDo: ['read'] });
+  dispatcher.register('read', (_args, { governance }) => JSON.stringify({ evidenceId: governance.evidenceId, decisionId: governance.decisionId, kept: 'yes' }));
+  await runtime.run(input); const { content } = model.seen[1].body.messages.at(-1); assert(content.includes('yes') && !/not-evidence:|local:/.test(content), content);
+});
+
+test('runners check their stores and keep their approvals', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'kontexa-local-')); const { dispatcher, runtime, gateway } = await alone(t, [], {}); const checkpointStore = new k.FileCheckpointStore(join(folder, 'runs.json'));
+  const make = [store => new k.DelegationRunner({ dispatcher, runtime, checkpointStore: store }), store => new k.RoutineRunner({ registry: new k.RoutineRegistry(), dispatcher, runtime, checkpointStore: store }), store => new k.ApprovalInbox({ gateway, runtime, checkpointStore: store })];
+  for (const create of make) { assert.throws(() => create(checkpointStore), /approvals kept in a file/); const made = create(new k.InMemoryCheckpointStore()); assert.throws(() => { made.approvalAdapter = {}; }, TypeError); }
 });

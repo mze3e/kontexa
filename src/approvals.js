@@ -1,4 +1,4 @@
-import { checkApprovals } from './step5-common.js';
+import { checkApprovals, checkStores, keepApprovals } from './step5-common.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { AUTHORITY_LEVELS } from './evolve.js';
@@ -64,6 +64,7 @@ export class ApprovalInbox {
     approvalAdapter = checkApprovals(mode, own, approvalAdapter ?? (mode === 'local' ? own : new GatewayApprovalAdapter(gateway)));
     if (mode === 'local' && approvalAdapter.mode !== 'local') throw new TypeError('The approvals do not match the connection mode');
     Object.assign(this, { checkpointStore, approvalAdapter, workloadTokenProvider, routineRunner, delegationRunner, runtime: runtime ?? routineRunner?.runtime ?? delegationRunner?.runtime });
+    checkStores(mode, checkpointStore, approvalAdapter); keepApprovals(this, mode);
     this.customResume = typeof resume === 'function';
     this.resume = resume ?? (this.runtime ? (id, proof) => this.#resumeRecord(id, proof) : undefined);
   }

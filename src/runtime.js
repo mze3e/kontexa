@@ -1,5 +1,4 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { resolve } from 'node:path';
 import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, ToolDispatcher } from './dispatcher.js';
@@ -7,8 +6,8 @@ import { ModelClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
 import { SkillRegistry } from './skills.js';
-import { FileCheckpointStore, InMemoryCheckpointStore, approvalCloser, withSpentSteps } from './checkpoints.js';
-import { scrub, freeze, localToken, checkApprovals } from './step5-common.js';
+import { approvalCloser, withSpentSteps } from './checkpoints.js';
+import { scrub, freeze, localToken, checkApprovals, checkStores } from './step5-common.js';
 const durableResume = Symbol('durableResume');
 const activatedSkill = Symbol('activatedSkill');
 const activeRuns = new WeakMap();
@@ -26,11 +25,7 @@ export class GovernedRuntime {
     if (config.gateway.mode !== mode || !['kognita', 'local'].includes(mode)) throw new TypeError('Model and tool calls must both go through Kognita, or neither');
     const approvals = config.approvalAdapter ?? (mode === 'local' ? config.dispatcher.approvals : new GatewayApprovalAdapter(config.gateway));
     checkApprovals(mode, config.dispatcher.approvals, approvals);
-    if (mode === 'local' && config.checkpointStore) {
-      const [runs, own] = [config.checkpointStore, approvals.store];
-      if (runs === own || (runs.path && own.path && resolve(runs.path) === resolve(own.path))) throw new TypeError('Local approvals need their own store');
-      if (runs instanceof FileCheckpointStore && own instanceof InMemoryCheckpointStore) throw new TypeError('Runs kept in a file need approvals kept in a file');
-    }
+    checkStores(mode, config.checkpointStore, approvals);
     // Fixed here, so a run cannot move from Kognita to a direct connection.
     for (const [key, value] of Object.entries({ mode, gateway: config.gateway, dispatcher: config.dispatcher })) Object.defineProperty(this, key, { value, enumerable: true });
     let adapter = approvals;
@@ -362,8 +357,13 @@ function eventRefs(value) { return { decisionId: value.decisionId, evidenceId: v
 function localFields({ evidenceId: _evidenceId, citations, error, ...fields }) { return { ...fields, ...(citations ? { localRule: citations[0] } : {}), ...(error === undefined ? {} : { error: error && typeof error === 'object' ? localFields(error) : error }) }; }
 function localLineage({ parentEvidenceId: _parentEvidenceId, ...lineage }) { return lineage; }
 // Placeholder references stay inside the runtime, also when a tool returns the result of a child run.
-const PLACEHOLDER = /^(?:local|not-evidence):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-function withoutReferences(key, value) { return PLACEHOLDER.test(value) || (key === 'citations' && PLACEHOLDER.test(this.evidenceId)) ? undefined : value; }
+const PLACEHOLDER = /(?:local|not-evidence):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+function withoutReferences(key, value) {
+  if (key === 'citations' && typeof this.evidenceId === 'string' && this.evidenceId.startsWith('not-evidence:')) return undefined;
+  if (typeof value !== 'string') return value;
+  const clean = value.replace(PLACEHOLDER, '');
+  return clean || !value ? clean : undefined;
+}
 function errorRefs(error) { return error.decisionId ? eventRefs(error) : {}; }
 
 function checkResumeOptions(options, context) { for (const key of ['purpose', 'subject', 'location', 'principalId']) if (options[key] !== undefined && options[key] !== context[key]) throw new Error(`Resume ${key} mismatch`); }

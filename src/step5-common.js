@@ -1,6 +1,7 @@
 import { request, references, contextHeaders, rejectCredentials, redactBearer } from './common.js';
 import { argumentsHash } from './dispatcher.js';
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import { statedOutcomes, strongestOutcome, outcomeToBoundary } from './evolve.js';
 
 export function freeze(value) { if (value && typeof value === 'object' && !Object.isFrozen(value)) { Object.values(value).forEach(freeze); Object.freeze(value); } return value; }
@@ -16,6 +17,13 @@ export function sameMode(runtime, dispatcher) {
 }
 // Alone, approvals come only from the runtime's own record. With Kognita, only from Kognita.
 export function checkApprovals(mode, own, adapter) { if (mode === 'local' ? !own || adapter !== own : adapter?.mode === 'local') throw new TypeError('The approvals do not match the connection mode'); return adapter; }
+export function checkStores(mode, runs, { store: own } = {}) {
+  if (mode !== 'local' || !runs) return;
+  if (runs === own || (runs.path && own.path && resolve(runs.path) === resolve(own.path))) throw new TypeError('Local approvals need their own store');
+  if (runs.path && !own.path) throw new TypeError('Runs kept in a file need approvals kept in a file');
+}
+// Alone, a runner or an inbox keeps the approvals it was created with.
+export function keepApprovals(target, mode) { if (mode === 'local') Object.defineProperty(target, 'approvalAdapter', { writable: false, configurable: false }); }
 export async function decide(dispatcher, action, args, context) {
   token(context); rejectCredentials(args);
   const check = value => { if (!value || typeof value !== 'object') return; for (const [key, item] of Object.entries(value)) { if (/token|secret|password|credential|authorization|api.?key/i.test(key) || (typeof item === 'string' && item.includes(context.workloadToken))) throw new TypeError('Credential in decision arguments'); check(item); } }; check(args);

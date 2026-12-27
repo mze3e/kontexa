@@ -21,7 +21,8 @@ function withoutKey(data, key) {
   }
   return clean;
 }
-const sameName = (a, b) => a.normalize('NFKC').trim().toLowerCase() === b.normalize('NFKC').trim().toLowerCase();
+const plainName = name => name.normalize('NFKC').replace(/[\p{Cf}\p{Cc}\s]/gu, '').toLowerCase();
+const sameName = (a, b) => plainName(a) === plainName(b);
 
 export class LocalModelError extends Error { constructor(message) { super(message); this.name = 'LocalModelError'; } }
 export class LocalModelClient extends ModelClient {
@@ -82,7 +83,7 @@ export class LocalApprovals {
   async decide(request) {
     const record = await this.#find(request);
     const { approver, decision } = request;
-    if (typeof approver !== 'string' || !approver.trim() || sameName(approver, record.agentId)) throw new Error('A named person must decide');
+    if (typeof approver !== 'string' || !plainName(approver) || sameName(approver, record.agentId)) throw new Error('A named person must decide');
     if (!['approve', 'deny'].includes(decision)) throw new TypeError('Invalid decision');
     if (Date.parse(record.expiresAt) <= Date.now()) throw new Error('Approval expired');
     if (record.status === 'pending') await (decision === 'approve' ? this.store.markApproved(record.checkpointId, { approver }) : this.store.markClosed(record.checkpointId, 'denied', { approver }));
