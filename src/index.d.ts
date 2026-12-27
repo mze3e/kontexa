@@ -14,6 +14,7 @@ export * from './evolve.js';
 export * from './agui.js';
 export * from './gateway.js';
 export * from './dispatcher.js';
+export * from './local.js';
 export * from './runtime.js';
 
 export * from './checkpoints.js';

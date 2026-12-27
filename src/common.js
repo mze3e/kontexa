@@ -13,6 +13,20 @@ export function validateUrl(value) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new TypeError('Invalid Kognita URL');
   return url.href.replace(/\/$/, '');
 }
+// Reads a standing key by name each time it is needed, so that it is never stored in configuration.
+export function keyName(name, url) {
+  if (name === undefined) return undefined;
+  if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new TypeError('A key is given as the name of an environment variable');
+  const { protocol, hostname } = new URL(url);
+  if (protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(hostname)) throw new TypeError('A key is sent only over HTTPS');
+  return name;
+}
+export function readKey(name, env) {
+  if (!name) return undefined;
+  const key = env[name];
+  if (typeof key !== 'string' || !key.trim() || /[\r\n]/.test(key)) throw new Error(`Environment variable ${name} is not set`);
+  return key;
+}
 export function contextHeaders(context = {}) {
   const headers = {};
   for (const [key, header] of Object.entries({ runId: 'X-Kognita-Run-Id', agentId: 'X-Kognita-Agent-Id', sessionId: 'X-Kognita-Session-Id', useCase: 'X-Kognita-Use-Case', workloadToken: 'X-Kognita-Workload-Token', purpose: 'X-Kognita-Purpose', subject: 'X-Kognita-Subject', location: 'X-Kognita-Location', principalId: 'X-Kognita-Principal-Id' })) {

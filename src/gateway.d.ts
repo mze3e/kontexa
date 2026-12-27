@@ -4,7 +4,14 @@ export interface ModelMessage { role: string; content?: string | null; tool_call
 export interface ToolCall { id: string; function: { name: string; arguments: string }; type?: string }
 export interface Completion { choices: { message: ModelMessage }[]; governance?: KognitaReferences; decisionId?: string; evidenceId?: string; citations?: string[]; [key: string]: unknown }
 export declare class KognitaGatewayError extends Error {}
-export declare class KognitaGatewayClient {
+export type ConnectionMode = 'kognita' | 'local';
+export declare abstract class ModelClient {
+  readonly mode: ConnectionMode; url: string; timeoutMs: number;
+  complete(body: { model: string; messages: ModelMessage[]; [key: string]: unknown }, context?: RunContext): Promise<Completion>;
+  health(): Promise<true>;
+}
+export declare class KognitaGatewayClient extends ModelClient {
+  readonly mode: 'kognita';
   constructor(config: { gatewayUrl: string; timeoutMs?: number });
   url: string; timeoutMs: number;
   complete(body: { model: string; messages: ModelMessage[]; [key: string]: unknown }, context?: RunContext): Promise<Completion>;

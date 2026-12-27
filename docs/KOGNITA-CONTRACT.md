@@ -1,6 +1,6 @@
 # How Kontexa and Kognita talk: proposal
 
-Status: proposal for review. No code has changed.
+Status: agreed in outline. Step 0 is built: Kontexa runs alone or with Kognita, never a mix. The connection to Kognita described here is not built.
 
 ## What is broken
 
@@ -19,7 +19,7 @@ Kontexa's README already says that `/v1/decide` and the approval paths are not p
 
 ## Kontexa works alone, and works with Kognita
 
-Kontexa must run without Kognita. Today it cannot: the runtime refuses to start without a Kognita client, and `docs/PLAN.md` says there is no path around Kognita. Both change.
+Kontexa runs without Kognita. See "Running alone" in the README.
 
 Kontexa talks to two standard endpoints, and does not know what is behind them:
 
@@ -39,7 +39,7 @@ Connecting Kognita is a change of configuration, not of code. Three rules keep t
 2. **No fallback.** With Kognita configured, a failure or a reply without `governance` stops the run. Kontexa never carries on alone.
 3. **Kontexa imports nothing from Kognita.** All Kognita-specific code sits in one adapter that can be left out.
 
-The claim "every action goes through Kognita" is then true only in the second mode, and the README and plan must say so.
+The claim "every action goes through Kognita" is then true only in the second mode.
 
 ### The allowed connections
 

@@ -18,9 +18,8 @@ def describe() -> dict[str, str]:
         "version": __version__,
         "status": STATUS,
         "summary": (
-            "Open-source governed agent runtime built on Kognita. "
-            "Every model call through kognita serve, every tool call "
-            "through Kognita's MCP proxy."
+            "Open-source agent runtime. Runs alone, or governed by Kognita, "
+            "where every model and tool call goes through Kognita."
         ),
         "homepage": "https://github.com/mze3e/kontexa",
     }

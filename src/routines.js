@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { decide, freeze, required, scrub, subset, token } from './step5-common.js';
+import { decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
 import { FileCheckpointStore, approvalCloser } from './checkpoints.js';
 import { rejectCredentials } from './common.js';
 import { argumentsHash } from './dispatcher.js';
@@ -37,7 +37,8 @@ export class RoutineRunner {
   #active = new Set();
   constructor({ registry, skills, dispatcher, runtime, dedupFilePath, checkpointStore, approvalAdapter, now = () => Date.now() }) {
     if (!(registry instanceof RoutineRegistry) || !dispatcher || !(runtime instanceof GovernedRuntime) || typeof now !== 'function') throw new TypeError('Invalid routine runner');
-    Object.assign(this, { registry, skills, dispatcher, runtime, checkpointStore, approvalAdapter, now });
+    sameMode(runtime, dispatcher);
+    Object.assign(this, { registry, skills, dispatcher, runtime, checkpointStore, approvalAdapter: approvalAdapter ?? (runtime.mode === 'local' ? runtime.approvalAdapter : undefined), now });
     if (dedupFilePath !== undefined) this.dedupStore = new FileCheckpointStore(dedupFilePath);
   }
   #validateRoutine(routine) {
@@ -53,6 +54,7 @@ export class RoutineRunner {
     }
   }
   async fire({ routineId, triggerId, scheduledAt, eventName, payload, workloadToken, tokenExpiresAt }) {
+    workloadToken = localToken(this.runtime.mode, workloadToken);
     const routine = this.registry.resolve(routineId); const t = routine.trigger;
     if (this.runtime.manifest.agentId !== routine.agentId || this.runtime.manifest.useCase !== (routine.useCase ?? routine.purpose)) throw new Error('Routine runtime identity mismatch');
     this.#validateRoutine(routine);
@@ -260,6 +262,7 @@ export class RoutineRunner {
   }
   async resumeTrigger(checkpointId, { workloadToken, approval }) {
     if (!this.checkpointStore || !this.approvalAdapter) throw new Error('Approval configuration required');
+    workloadToken = localToken(this.runtime.mode, workloadToken);
     const record = await this.checkpointStore.get(checkpointId);
     if (!record || !['pending', 'approved'].includes(record.status) || record.toolName !== 'routine.trigger' || record.resumePayload?.kind !== 'routine') throw new Error('Invalid routine checkpoint');
     const routine = this.registry.resolve(record.toolArgs.routineId);

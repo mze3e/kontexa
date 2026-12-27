@@ -56,7 +56,7 @@ function recordLineage(record) { return record?.resumePayload?.context?.lineage 
 export class ApprovalInbox {
   constructor({ checkpointStore, gateway, approvalAdapter, resume, runtime, workloadTokenProvider, routineRunner, delegationRunner }) {
     if (!checkpointStore || (!gateway && !approvalAdapter)) throw new TypeError('Checkpoint store and approval adapter required');
-    Object.assign(this, { checkpointStore, approvalAdapter: approvalAdapter ?? new GatewayApprovalAdapter(gateway), workloadTokenProvider, routineRunner, delegationRunner, runtime: runtime ?? routineRunner?.runtime ?? delegationRunner?.runtime });
+    Object.assign(this, { checkpointStore, approvalAdapter: approvalAdapter ?? (gateway.mode === 'local' ? runtime?.approvalAdapter ?? routineRunner?.runtime?.approvalAdapter ?? delegationRunner?.runtime?.approvalAdapter : new GatewayApprovalAdapter(gateway)), workloadTokenProvider, routineRunner, delegationRunner, runtime: runtime ?? routineRunner?.runtime ?? delegationRunner?.runtime });
     this.customResume = typeof resume === 'function';
     this.resume = resume ?? (this.runtime ? (id, proof) => this.#resumeRecord(id, proof) : undefined);
   }
@@ -74,6 +74,7 @@ export class ApprovalInbox {
     const childWorkloadToken = typeof provided === 'object' && provided ? provided.childWorkloadToken : undefined;
     if (record?.resumePayload?.kind === 'routine' || record?.toolName === 'routine.trigger') return this.routineRunner.resumeTrigger(id, { workloadToken, approval: proof });
     if (isDelegation(record)) return this.delegationRunner.resumeDelegation({ checkpointId: id, approvalId: record.approvalId, workloadToken, childWorkloadToken, approval: proof });
+    if (recordLineage(record) && this.runtime?.mode === 'local') return this.delegationRunner.resumeChild({ checkpointId: id, approvalId: record.approvalId, approval: proof });
     if (recordLineage(record)) {
       if (!childWorkloadToken || childWorkloadToken === workloadToken) throw new Error('Distinct child workload token required');
       return this.delegationRunner.resumeChild({ checkpointId: id, childWorkloadToken, approvalId: record.approvalId, approval: proof });
@@ -104,8 +105,8 @@ export class ApprovalInbox {
 }
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 function html(cards, csrf) {
-  const rows = cards.map(card => `<article><h2>${escape(card.toolName)}</h2><p>${escape(card.evolveWording)} | ${escape(card.evolveLevel)}</p><p>Approval: ${escape(card.approvalId)} | Decision: ${escape(card.decisionId)} | Evidence: ${escape(card.evidenceId)}</p><p>Agent: ${escape(card.agentId)} | Run: ${escape(card.runId)}</p><p>Arguments: ${escape(JSON.stringify(card.redactedArguments))}</p><p>Arguments hash: ${escape(card.argumentsHash)}</p><p>Citations: ${escape(card.citations.join(', '))}</p><button data-id="${escape(card.checkpointId)}" data-decision="approve">Approve</button><button data-id="${escape(card.checkpointId)}" data-decision="deny">Deny</button></article>`).join('');
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Approvals</title></head><body><h1>Approvals</h1><p>Boundaries: ${['Always do', 'Ask first', 'Never do'].map(escape).join(', ')}. Authority: ${Object.keys(AUTHORITY_LEVELS).map(escape).join(', ')}.</p>${rows}<script>document.addEventListener('click',async e=>{if(!e.target.matches('button[data-id]'))return; const r=await fetch('/approvals/'+encodeURIComponent(e.target.dataset.id)+'/decision',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':${JSON.stringify(csrf)}},body:JSON.stringify({decision:e.target.dataset.decision})}); alert(r.ok?'Decision sent to Kognita':'Decision failed'); if(r.ok)location.reload();});</script></body></html>`;
+  const rows = cards.map(card => `<article><h2>${escape(card.toolName)}</h2><p>${escape(card.evolveWording)} | ${escape(card.evolveLevel)}</p><p>Approval: ${escape(card.approvalId)} | Decision: ${escape(card.decisionId)} | ${String(card.evidenceId).startsWith('not-evidence:') ? 'Local approval, not evidence' : `Evidence: ${escape(card.evidenceId)}`}</p><p>Agent: ${escape(card.agentId)} | Run: ${escape(card.runId)}</p><p>Arguments: ${escape(JSON.stringify(card.redactedArguments))}</p><p>Arguments hash: ${escape(card.argumentsHash)}</p><p>Citations: ${escape(card.citations.join(', '))}</p><button data-id="${escape(card.checkpointId)}" data-decision="approve">Approve</button><button data-id="${escape(card.checkpointId)}" data-decision="deny">Deny</button></article>`).join('');
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Approvals</title></head><body><h1>Approvals</h1><p>Boundaries: ${['Always do', 'Ask first', 'Never do'].map(escape).join(', ')}. Authority: ${Object.keys(AUTHORITY_LEVELS).map(escape).join(', ')}.</p>${rows}<script>document.addEventListener('click',async e=>{if(!e.target.matches('button[data-id]'))return; const r=await fetch('/approvals/'+encodeURIComponent(e.target.dataset.id)+'/decision',{method:'POST',headers:{'content-type':'application/json','x-csrf-token':${JSON.stringify(csrf)}},body:JSON.stringify({decision:e.target.dataset.decision})}); alert(r.ok?'Decision recorded':'Decision failed'); if(r.ok)location.reload();});</script></body></html>`;
 }
 export function createApprovalInboxHandler(options) {
   const inbox = options instanceof ApprovalInbox ? options : new ApprovalInbox(options);
