@@ -2,6 +2,7 @@ import { request, references, contextHeaders, rejectCredentials, redactBearer } 
 import { argumentsHash } from './dispatcher.js';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
+import { FileCheckpointStore, InMemoryCheckpointStore } from './checkpoints.js';
 import { statedOutcomes, strongestOutcome, outcomeToBoundary } from './evolve.js';
 
 export function freeze(value) { if (value && typeof value === 'object' && !Object.isFrozen(value)) { Object.values(value).forEach(freeze); Object.freeze(value); } return value; }
@@ -17,10 +18,11 @@ export function sameMode(runtime, dispatcher) {
 }
 // Alone, approvals come only from the runtime's own record. With Kognita, only from Kognita.
 export function checkApprovals(mode, own, adapter) { if (mode === 'local' ? !own || adapter !== own : adapter?.mode === 'local') throw new TypeError('The approvals do not match the connection mode'); return adapter; }
-export function checkStores(mode, runs, { store: own } = {}) {
+export function checkStores(mode, runs, approvals) {
   if (mode !== 'local' || !runs) return;
+  const own = approvals?.store;
   if (runs === own || (runs.path && own.path && resolve(runs.path) === resolve(own.path))) throw new TypeError('Local approvals need their own store');
-  if (runs.path && !own.path) throw new TypeError('Runs kept in a file need approvals kept in a file');
+  if (runs instanceof FileCheckpointStore && own instanceof InMemoryCheckpointStore) throw new TypeError('Runs kept in a file need approvals kept in a file');
 }
 // Alone, a runner or an inbox keeps the approvals it was created with.
 export function keepApprovals(target, mode) { if (mode === 'local') Object.defineProperty(target, 'approvalAdapter', { writable: false, configurable: false }); }
