@@ -11,7 +11,11 @@ export function token(context) { required(context?.workloadToken, 'workload toke
 // Alone, there is no workload identity to present. Each run still gets its own value, so that a parent and a child
 // stay distinct. It is never sent anywhere.
 export function localToken(mode, value) { return value === undefined && mode === 'local' ? `local-${randomUUID()}` : value; }
-export function sameMode(runtime, dispatcher) { if ((dispatcher.mode ?? 'kognita') !== runtime.mode) throw new TypeError('The runner and its runtime must use the same connection mode'); }
+export function sameMode(runtime, dispatcher) {
+  if ((dispatcher.mode ?? 'kognita') !== runtime.mode || (runtime.mode === 'local' && dispatcher.approvals !== runtime.dispatcher.approvals)) throw new TypeError('The runner and its runtime must use the same connection mode');
+}
+// Alone, approvals come only from the runtime's own record. With Kognita, only from Kognita.
+export function checkApprovals(mode, own, adapter) { if (mode === 'local' ? !own || adapter !== own : adapter?.mode === 'local') throw new TypeError('The approvals do not match the connection mode'); return adapter; }
 export async function decide(dispatcher, action, args, context) {
   token(context); rejectCredentials(args);
   const check = value => { if (!value || typeof value !== 'object') return; for (const [key, item] of Object.entries(value)) { if (/token|secret|password|credential|authorization|api.?key/i.test(key) || (typeof item === 'string' && item.includes(context.workloadToken))) throw new TypeError('Credential in decision arguments'); check(item); } }; check(args);

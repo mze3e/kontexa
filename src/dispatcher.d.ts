@@ -6,9 +6,11 @@ export interface ApprovalDecision { decisionId: string; evidenceId: string; [key
 export type ToolResult = ({ status: 'suspended'; checkpoint: SuspendToken } | { status: 'executed'; result: unknown }) & DecisionReferences;
 export declare class GovernedToolError extends Error { constructor(message: string, details?: Record<string, unknown>); decisionId?: string; evidenceId?: string; citations?: string[]; outcome?: Outcome; evolveBoundary?: Boundary }
 export declare function argumentsHash(args: unknown): string;
+export interface DecisionRequest { toolName: string; args: unknown; hash: string; context: RunContext; profileHash?: string; approval?: ApprovalDecision }
 export declare abstract class ToolDispatcher {
   readonly mode: ConnectionMode; timeoutMs: number;
   fork(): ToolDispatcher;
+  abstract decision(request: DecisionRequest): Promise<unknown>;
   register(name: string, handler: (args: unknown, context: RunContext) => unknown | Promise<unknown>, profileHash?: string, validate?: (args: unknown, context: RunContext) => void, normalize?: (args: unknown, context: RunContext) => unknown, binding?: { bindingType?: string; rebind?: (profile: import('./sandbox.js').EnvironmentProfile) => { handler: (args: unknown, context: RunContext) => unknown | Promise<unknown>; profileHash?: string; validate?: (args: unknown, context: RunContext) => void; normalize?: (args: unknown, context: RunContext) => unknown }; requiredPermissions?: string[]; requiredScopes?: string[] }): void;
   dispatch(input: { toolName: string; args: unknown; context: RunContext; approval?: ApprovalDecision; beforeHandler?: () => void | Promise<void>; onDecision?: (refs: DecisionReferences) => void }): Promise<ToolResult>;
 }
@@ -16,4 +18,5 @@ export declare class GovernedToolDispatcher extends ToolDispatcher {
   constructor(config: { proxyUrl: string; timeoutMs?: number });
   readonly mode: 'kognita'; url: string;
   fork(): GovernedToolDispatcher;
+  decision(request: DecisionRequest): Promise<unknown>;
 }

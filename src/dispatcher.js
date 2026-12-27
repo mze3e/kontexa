@@ -26,6 +26,8 @@ export class ToolDispatcher {
     if (typeof toolName !== 'string' || !toolName || !context?.agentId || !context?.runId) throw new GovernedToolError('Tool and run identity are required');
     const keys = ['runId', 'sessionId', 'agentId', 'useCase', 'workloadToken', 'purpose', 'subject', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions', 'skill', 'profileHash'];
     const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
+    // Copied once, so that the approval that was checked is the one that is used.
+    try { approval = approval && structuredClone(approval); } catch { throw new GovernedToolError('Invalid approval'); }
     try { context = freeze(structuredClone(Object.fromEntries(keys.filter(key => Object.hasOwn(context, key)).map(key => [key, context[key]])))); args = this.handlers.get(toolName)?.normalize?.(args, context) ?? args; this.handlers.get(toolName)?.validate?.(args, context); } catch { throw new GovernedToolError('Invalid tool arguments or context', { validationFailed: true }); }
     if (context.profileHash && this.handlers.get(toolName)?.bindingType !== 'remote' && this.handlers.get(toolName)?.profileHash !== context.profileHash) throw new GovernedToolError('Tool sandbox profile mismatch');
     let hash;

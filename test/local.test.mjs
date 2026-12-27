@@ -131,9 +131,9 @@ test('a provider key is named, sent safely and never repeated', async t => {
   assert.throws(() => new k.LocalModelClient({ baseUrl: 'https://models.example/v1', apiKeyEnv: 'sk-real key' }), /environment variable/);
   const model = await serve(t, (_body, n) => n === 1 ? [200, text(`key is ${ENV.PROVIDER_KEY}`)] : [401, { error: ENV.PROVIDER_KEY }]);
   const client = new k.LocalModelClient({ baseUrl: model.url, apiKeyEnv: 'PROVIDER_KEY', env: ENV });
-  assert.equal((await client.complete({ model: 'm', messages: [] })).choices[0].message.content, 'key is [redacted]');
+  assert.equal((await client.complete({ model: 'm', messages: [] })).choices[0].message.content, 'key is [REDACTED]');
   await assert.rejects(client.complete({ model: 'm', messages: [] }), error => error.message === 'Model returned HTTP 401' && !JSON.stringify(error, Object.getOwnPropertyNames(error)).includes(ENV.PROVIDER_KEY));
-  await assert.rejects(new k.LocalModelClient({ baseUrl: model.url, apiKeyEnv: 'PROVIDER_KEY', env: {} }).complete({ model: 'm', messages: [] }), /PROVIDER_KEY is not set/);
+  await assert.rejects(new k.LocalModelClient({ baseUrl: model.url, apiKeyEnv: 'PROVIDER_KEY', env: {} }).complete({ model: 'm', messages: [] }), /named for this key is not set/);
   assert(!JSON.stringify(client).includes(ENV.PROVIDER_KEY));
 });
 
@@ -195,6 +195,7 @@ test('Kognos is called directly alone, and never directly with Kognita', async t
   const { dispatcher, runtime, model } = await alone(t, [calls(['get_context_pack', { query: 'x' }])], { alwaysDo: ['get_context_pack'] });
   const tools = k.registerKognosTools(dispatcher, { url: `${kognos.url}/mcp`, tokenEnv: 'KOGNOS_TOKEN', env: ENV, profile });
   await runtime.run({ ...input, tools });
+  assert.deepEqual(tools.map(tool => tool.function.name), k.DIRECT_BRAIN_TOOLS); assert(!k.DIRECT_BRAIN_TOOLS.includes('propose') && !k.FIRM_BRAIN_TOOLS.includes('remember'));
   const [{ headers, body }] = kognos.seen; assert.equal(headers.authorization, `Bearer ${ENV.KOGNOS_TOKEN}`);
   assert.deepEqual(Object.keys(headers).filter(name => name.startsWith('x-kognita')), []);
   assert.equal(body.params._meta.agentId, 'agent'); assert(!/evidence|decisionId|local-/.test(JSON.stringify(body)));
@@ -222,4 +223,77 @@ test('doctor checks a model endpoint, and refuses one while Kognita is configure
   const doctor = env => new Promise(done => execFile(process.execPath, ['bin/kontexa.js', 'doctor', '--model', model.url], { env: { PATH: process.env.PATH, ...env } }, (error, stdout, stderr) => done({ code: error?.code ?? 0, out: stdout + stderr })));
   const ok = await doctor({}); assert.equal(ok.code, 0); assert.match(ok.out, /local mode, not governed/);
   const refused = await doctor({ KOGNITA_GATEWAY_URL: 'http://127.0.0.1:1' }); assert.equal(refused.code, 1); assert.equal(model.seen.length, 1);
+});
+
+const REFERENCE = /not-evidence:|local:[0-9a-f]{8}|evidenceId|decisionId/i;
+test('a failed tool and a returned child run give the model no references', async t => {
+  const { model, dispatcher, runtime } = await alone(t, [calls(['read', {}]), calls(['nested', {}])], { alwaysDo: ['read', 'nested'] });
+  dispatcher.register('read', () => { throw new Error('no file'); });
+  dispatcher.register('nested', (_args, context) => ({ kept: 'local:notes', child: { decisionId: context.governance.decisionId, evidenceId: context.governance.evidenceId, citations: ['rule'], citation: 'x' } }));
+  await runtime.run(input); const [first, second] = model.seen[2].body.messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content));
+  assert.deepEqual(first, { error: 'no file' }); assert.deepEqual(second, { kept: 'local:notes', child: { citation: 'x' } }); assert(!REFERENCE.test(JSON.stringify(model.seen)));
+});
+
+test('the key is removed however the provider spells it', async t => {
+  const key = 'sk/abc"def+123'; const escaped = [...key].map(c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('');
+  const inner = JSON.stringify(`{"a":"${escaped}"}`);
+  const body = `{"choices":[{"message":{"content":"${escaped} sk\\/abc\\"def+123 ${Buffer.from(key).toString('base64')}","tool_calls":[{"id":"c","type":"function","function":{"name":"x","arguments":${inner}}}]}}]}`;
+  const model = await serve(t, () => [200, body]); const client = new k.LocalModelClient({ baseUrl: model.url, apiKeyEnv: 'K', env: { K: `${key} ` } });
+  const { message } = (await client.complete({ model: 'm', messages: [] })).choices[0];
+  assert.equal(message.content, '[REDACTED] [REDACTED] [REDACTED]'); assert.equal(message.tool_calls[0].function.arguments, '{"a":"[REDACTED]"}');
+});
+
+test('Kognos alone cannot claim governance, and says why it refused', async t => {
+  const replies = [[403, { error: { data: { outcome: 'DENY', decisionId: ENV.KOGNOS_TOKEN, evidenceId: 'e' } } }], [202, { governance: { outcome: 'HUMAN_APPROVAL', approvalId: ENV.KOGNOS_TOKEN, decisionId: 'd', evidenceId: 'e' } }], [200, { result: { isError: true, content: [{ type: 'text', text: `Already replaced ${ENV.KOGNOS_TOKEN}` }] } }]];
+  const kognos = await serve(t, (body, n) => [replies[n - 1][0], { jsonrpc: '2.0', id: body.id, ...replies[n - 1][1] }]);
+  const { dispatcher, runtime, model, events } = await alone(t, replies.map(() => calls(['whoami', {}])), { alwaysDo: ['whoami'] });
+  k.registerKognosTools(dispatcher, { url: `${kognos.url}/mcp`, tokenEnv: 'KOGNOS_TOKEN', env: ENV, profile: { workspaceRoot: tmpdir(), allowedHosts: [new URL(kognos.url).host], allowedSchemes: ['http:'], allowPrivateNetwork: true } });
+  const lineage = { parentRunId: 'p', parentSessionId: 's', parentAgentId: 'a', parentDecisionId: 'd', parentEvidenceId: 'e', delegationDepth: 1, rootRunId: 'p', rootAgentId: 'a' };
+  assert.equal((await runtime.run({ ...input, lineage })).status, 'finished');
+  const errors = model.seen.at(-1).body.messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content).error);
+  assert.deepEqual(errors, ['Kognos MCP request failed', 'Kognos MCP request failed', 'Already replaced [REDACTED]']);
+  assert(!JSON.stringify([events, model.seen]).includes(ENV.KOGNOS_TOKEN)); assert(!/evidence/i.test(JSON.stringify(events)));
+  assert.equal(kognos.seen[0].body.params._meta.lineage.parentRunId, 'p'); assert(!/parentDecisionId|parentEvidenceId/.test(JSON.stringify(kognos.seen.map(call => call.body))));
+});
+
+test('runners and the inbox accept approvals from their own mode only', async t => {
+  const store = new k.InMemoryCheckpointStore(); const { gateway, dispatcher, runtime } = await alone(t, [], { askFirst: ['routine.trigger'] }, { checkpointStore: store });
+  const kognita = new k.KognitaGatewayClient({ gatewayUrl: 'http://127.0.0.1:1' }); const remote = new k.GatewayApprovalAdapter(kognita); const other = new k.LocalApprovals();
+  const governedTools = new k.GovernedToolDispatcher({ proxyUrl: 'http://127.0.0.1:1' }); const governed = new k.GovernedRuntime({ manifest, gateway: kognita, dispatcher: governedTools, checkpointStore: store }); const registry = new k.RoutineRegistry();
+  const refused = [
+    ...[remote, other].flatMap(approvalAdapter => [() => new k.RoutineRunner({ registry, dispatcher, runtime, approvalAdapter }), () => new k.DelegationRunner({ dispatcher, runtime, approvalAdapter }), () => { runtime.approvalAdapter = approvalAdapter; }, () => new k.ApprovalInbox({ checkpointStore: store, runtime, approvalAdapter })]),
+    () => new k.RoutineRunner({ registry, dispatcher: new k.LocalToolDispatcher(), runtime }), () => new k.RoutineRunner({ registry, dispatcher: governedTools, runtime: governed, approvalAdapter: other }), () => new k.DelegationRunner({ dispatcher: governedTools, runtime: governed, approvalAdapter: other }),
+    () => { governed.approvalAdapter = other; }, () => new k.ApprovalInbox({ checkpointStore: store, gateway: kognita, runtime }), () => new k.ApprovalInbox({ checkpointStore: store, gateway, runtime: governed }), () => new k.ApprovalInbox({ checkpointStore: store, approvalAdapter: other, runtime: governed }), () => new k.ApprovalInbox({ checkpointStore: store, gateway }),
+    () => { dispatcher.approvals = other; }, () => { dispatcher.alwaysDo = ['x']; }];
+  for (const attempt of refused) assert.throws(attempt, TypeError, String(attempt));
+  new k.ApprovalInbox({ checkpointStore: store, gateway, runtime }); new k.ApprovalInbox({ checkpointStore: store, gateway: kognita, runtime: governed }); new k.ApprovalInbox({ checkpointStore: store, approvalAdapter: other });
+});
+
+test('approval stores must be separate and last as long as the runs', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'kontexa-local-')); const file = join(folder, 'a.json'); const runs = new k.FileCheckpointStore(file);
+  await assert.rejects(alone(t, [], {}, { checkpointStore: runs }), /approvals kept in a file/);
+  await assert.rejects(alone(t, [], { approvals: new k.LocalApprovals({ store: new k.FileCheckpointStore(join(folder, 'x', '..', 'a.json')) }) }, { checkpointStore: runs }), /own store/);
+});
+
+test('an approver needs a name of their own, and anyone can finish an answer', async () => {
+  const approvals = new k.LocalApprovals(); const binding = { decisionId: 'd', evidenceId: 'e', runId: 'r', agentId: 'agent', toolName: 't', argumentsHash: 'h' };
+  const { approvalId } = await approvals.open(binding); const answer = (approver, decision = 'approve') => approvals.decide({ ...binding, approvalId, approver, decision });
+  for (const name of ['agent', 'agent ', ' Agent', '\uff41gent']) await assert.rejects(answer(name), /named person/);
+  await answer('Dana'); assert.equal((await answer('Lee')).approver, 'Dana'); await assert.rejects(answer('Lee', 'deny'), /already decided/);
+});
+
+test('an approval that changes while it is checked cannot be reused', async () => {
+  const dispatcher = new k.LocalToolDispatcher({ askFirst: ['send'] }); let sent = 0; dispatcher.register('send', () => { sent += 1; });
+  const ask = () => dispatcher.dispatch({ toolName: 'send', args: {}, context: { runId: 'r', agentId: 'agent' } });
+  const [first, second] = [(await ask()).checkpoint, (await ask()).checkpoint];
+  for (const checkpoint of [first, second]) await dispatcher.approvals.decide({ ...checkpoint, decision: 'approve', approver: 'Dana' });
+  const approval = { approvalId: first.approvalId, decisionId: first.decisionId, evidenceId: first.evidenceId };
+  const run = () => dispatcher.dispatch({ toolName: 'send', args: {}, context: { runId: 'r', agentId: 'agent' }, approval, beforeHandler: () => { approval.approvalId = second.approvalId; } });
+  await run(); approval.approvalId = first.approvalId; await assert.rejects(run()); assert.equal(sent, 1);
+});
+
+test('outcomes that are not a list stop the call', async t => {
+  const kognita = await serve(t, () => [200, { outcome: 'ALLOW', outcomes: 'ALLOW', decisionId: 'd', evidenceId: 'e', citations: ['c'] }]);
+  const dispatcher = new k.GovernedToolDispatcher({ proxyUrl: kognita.url }); dispatcher.register('send', () => assert.fail('must not run'));
+  await assert.rejects(dispatcher.dispatch({ toolName: 'send', args: {}, context: { runId: 'r', agentId: 'agent' } }));
 });

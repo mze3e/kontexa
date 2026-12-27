@@ -1,4 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { resolve } from 'node:path';
 import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, ToolDispatcher } from './dispatcher.js';
@@ -6,8 +7,8 @@ import { ModelClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
 import { SkillRegistry } from './skills.js';
-import { approvalCloser, withSpentSteps } from './checkpoints.js';
-import { scrub, freeze, localToken } from './step5-common.js';
+import { FileCheckpointStore, InMemoryCheckpointStore, approvalCloser, withSpentSteps } from './checkpoints.js';
+import { scrub, freeze, localToken, checkApprovals } from './step5-common.js';
 const durableResume = Symbol('durableResume');
 const activatedSkill = Symbol('activatedSkill');
 const activeRuns = new WeakMap();
@@ -24,20 +25,26 @@ export class GovernedRuntime {
     const mode = config.dispatcher.mode;
     if (config.gateway.mode !== mode || !['kognita', 'local'].includes(mode)) throw new TypeError('Model and tool calls must both go through Kognita, or neither');
     const approvals = config.approvalAdapter ?? (mode === 'local' ? config.dispatcher.approvals : new GatewayApprovalAdapter(config.gateway));
-    if (mode === 'local' ? approvals !== config.dispatcher.approvals : approvals.mode === 'local') throw new TypeError('The approvals do not match the connection mode');
-    if (mode === 'local' && config.checkpointStore && config.checkpointStore === approvals.store) throw new TypeError('Local approvals need their own store');
+    checkApprovals(mode, config.dispatcher.approvals, approvals);
+    if (mode === 'local' && config.checkpointStore) {
+      const [runs, own] = [config.checkpointStore, approvals.store];
+      if (runs === own || (runs.path && own.path && resolve(runs.path) === resolve(own.path))) throw new TypeError('Local approvals need their own store');
+      if (runs instanceof FileCheckpointStore && own instanceof InMemoryCheckpointStore) throw new TypeError('Runs kept in a file need approvals kept in a file');
+    }
     // Fixed here, so a run cannot move from Kognita to a direct connection.
     for (const [key, value] of Object.entries({ mode, gateway: config.gateway, dispatcher: config.dispatcher })) Object.defineProperty(this, key, { value, enumerable: true });
+    let adapter = approvals;
+    Object.defineProperty(this, 'approvalAdapter', { enumerable: true, get: () => adapter, set: value => { adapter = checkApprovals(mode, config.dispatcher.approvals, value); } });
     activeRuns.set(this, new Map()); reservedRuns.set(this, new Map());
     this.skillRegistry = config.skillRegistry; this.manifest = { ...config.manifest };
-    this.checkpointStore = config.checkpointStore; this.approvalAdapter = approvals;
+    this.checkpointStore = config.checkpointStore;
     this.events = config.events ?? new EventStream();
     if (config.hooks?.onEvent) this.events.subscribe(config.hooks.onEvent);
   }
   // A run that is saving its suspended state, or has not claimed its approval, has no usable handle: steps charged to
   // it now would not be saved.
   getActiveRunHandle(runId) { const handle = activeRuns.get(this).get(runId); return handle && usable(handle) ? handle : undefined; }
-  emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const skill = this.activeSkills?.get(fields.runId); const pin = skill ? { name: skill.name, version: skill.version, sha256: skill.sha256, decisionId: skill.decisionId, evidenceId: skill.evidenceId, citations: skill.citations } : undefined; const event = createEvent(type, scrub({ ...(this.mode === 'local' ? localFields(fields) : fields), ...(lineage ? { lineage } : {}), ...(pin ? { skill: this.mode === 'local' ? localFields(pin) : pin } : {}), ...(this.mode === 'local' || type === 'RUN_STARTED' ? { mode: this.mode } : {}) }, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
+  emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const skill = this.activeSkills?.get(fields.runId); const pin = skill ? { name: skill.name, version: skill.version, sha256: skill.sha256, decisionId: skill.decisionId, evidenceId: skill.evidenceId, citations: skill.citations } : undefined; const event = createEvent(type, scrub({ ...(this.mode === 'local' ? localFields(fields) : fields), ...(lineage ? { lineage: this.mode === 'local' ? localLineage(lineage) : lineage } : {}), ...(pin ? { skill: this.mode === 'local' ? localFields(pin) : pin } : {}), ...(this.mode === 'local' || type === 'RUN_STARTED' ? { mode: this.mode } : {}) }, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
   async run(input = {}) {
     const safe = input && typeof input === 'object' ? { messages: input.messages, model: input.model, tools: input.tools, sessionId: input.sessionId, runId: input.runId, workloadToken: input.workloadToken, purpose: input.purpose, subject: input.subject, location: input.location, principalId: input.principalId, lineage: input.lineage, allowedTools: input.allowedTools, maxSteps: input.maxSteps, skill: input.skill, scopes: input.scopes, entitlements: input.entitlements, permissions: input.permissions, profileHash: input.profileHash, sandboxProfile: input.sandboxProfile, decisionId: input.decisionId, evidenceId: input.evidenceId, delegationDepth: input.delegationDepth, rootRunId: input.rootRunId } : {};
     return this.#executeRun(safe);
@@ -300,11 +307,11 @@ export class GovernedRuntime {
     let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onDecision: refs => {
       this.emit('TOOL_CALL_START', { runId: state.context.runId, toolCallId: call.id, toolName: call.function.name, ...refs });
       this.emit('TOOL_CALL_ARGS', { runId: state.context.runId, toolCallId: call.id, args: approvalArguments(call.function.name, args, state.context.workloadToken), ...refs });
-    } }); } catch (error) { if ((beforeHandler && error.validationFailed) || (!error.handlerFailed && !error.validationFailed)) throw error; result = { status: 'executed', failed: true, result: { error: error.message, ...eventRefs(error) }, ...eventRefs(error) }; }
+    } }); } catch (error) { if ((beforeHandler && error.validationFailed) || (!error.handlerFailed && !error.validationFailed)) throw error; result = { status: 'executed', failed: true, result: { error: error.message, ...(this.mode === 'local' ? {} : eventRefs(error)) }, ...eventRefs(error) }; }
     if (result.status === 'executed') {
       if (afterHandler) await afterHandler();
       this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, ...(result.failed ? { error: result.result } : {}), ...eventRefs(result), ...(Array.isArray(result.result?.sourceCitations) ? { sourceCitations: result.result.sourceCitations } : {}) });
-      state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result) ?? 'null' });
+      state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result, this.mode === 'local' ? withoutReferences : undefined) ?? 'null' });
     }
     return result;
   }
@@ -353,6 +360,10 @@ function boundArguments(dispatcher, toolName, args, context) { try { return disp
 function eventRefs(value) { return { decisionId: value.decisionId, evidenceId: value.evidenceId, citations: value.citations, evolveBoundary: value.evolveBoundary }; }
 // A local run has no evidence, so its events carry the rule that applied and no evidence ID or citation.
 function localFields({ evidenceId: _evidenceId, citations, error, ...fields }) { return { ...fields, ...(citations ? { localRule: citations[0] } : {}), ...(error === undefined ? {} : { error: error && typeof error === 'object' ? localFields(error) : error }) }; }
+function localLineage({ parentEvidenceId: _parentEvidenceId, ...lineage }) { return lineage; }
+// Placeholder references stay inside the runtime, also when a tool returns the result of a child run.
+const PLACEHOLDER = /^(?:local|not-evidence):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+function withoutReferences(key, value) { return PLACEHOLDER.test(value) || (key === 'citations' && PLACEHOLDER.test(this.evidenceId)) ? undefined : value; }
 function errorRefs(error) { return error.decisionId ? eventRefs(error) : {}; }
 
 function checkResumeOptions(options, context) { for (const key of ['purpose', 'subject', 'location', 'principalId']) if (options[key] !== undefined && options[key] !== context[key]) throw new Error(`Resume ${key} mismatch`); }

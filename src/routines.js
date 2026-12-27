@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
+import { checkApprovals, decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
 import { FileCheckpointStore, approvalCloser } from './checkpoints.js';
 import { rejectCredentials } from './common.js';
 import { argumentsHash } from './dispatcher.js';
@@ -38,7 +38,8 @@ export class RoutineRunner {
   constructor({ registry, skills, dispatcher, runtime, dedupFilePath, checkpointStore, approvalAdapter, now = () => Date.now() }) {
     if (!(registry instanceof RoutineRegistry) || !dispatcher || !(runtime instanceof GovernedRuntime) || typeof now !== 'function') throw new TypeError('Invalid routine runner');
     sameMode(runtime, dispatcher);
-    Object.assign(this, { registry, skills, dispatcher, runtime, checkpointStore, approvalAdapter: approvalAdapter ?? (runtime.mode === 'local' ? runtime.approvalAdapter : undefined), now });
+    if (runtime.mode === 'local') approvalAdapter ??= runtime.approvalAdapter;
+    Object.assign(this, { registry, skills, dispatcher, runtime, checkpointStore, approvalAdapter: checkApprovals(runtime.mode, runtime.dispatcher.approvals, approvalAdapter), now });
     if (dedupFilePath !== undefined) this.dedupStore = new FileCheckpointStore(dedupFilePath);
   }
   #validateRoutine(routine) {

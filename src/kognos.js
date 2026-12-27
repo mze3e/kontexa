@@ -7,7 +7,10 @@ import { scrubSecrets } from './secrets.js';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 export const FIRM_BRAIN_TOOLS = Object.freeze(['whoami', 'get_truth_map', 'get_context_pack', 'get_playbook', 'resolve_source', 'get_passage', 'list_signals_since', 'propose', 'health']);
+// Without Kognita nobody can approve a proposal. An agent stores its own note instead, and Kognos marks it unverified.
+export const DIRECT_BRAIN_TOOLS = Object.freeze([...FIRM_BRAIN_TOOLS.filter(name => name !== 'propose'), 'remember']);
 const schemas = {
+  remember: [{ title: { type: 'string' }, text: { type: 'string' }, source: { type: ['string', 'null'] }, expires_at: { type: ['string', 'null'] }, replaces: { type: ['string', 'null'] } }, ['title', 'text']],
   whoami: [{}, []], get_truth_map: [{}, []], health: [{}, []],
   get_context_pack: [{ purpose: { type: 'string' }, entity: { type: ['string', 'null'] }, query: { type: ['string', 'null'] }, query_vector: { type: ['array', 'null'], items: { type: 'number' } }, limit: { type: 'integer' }, as_of_valid: { type: ['string', 'null'] }, as_of_recorded: { type: ['string', 'null'] }, rrf_k: { type: 'number' }, text_weight: { type: 'number' }, vector_weight: { type: 'number' } }, []],
   get_playbook: [{ key: { type: 'string' } }, ['key']], resolve_source: [{ question_class: { type: 'string' } }, ['question_class']],
@@ -137,21 +140,21 @@ export class KognosClient {
   // With Kognita, proxyUrl is its MCP proxy. Alone, url is the Kognos server and tokenEnv names its access token.
   constructor({ dispatcher, proxyUrl, url: directUrl, tokenEnv, env = process.env, profile, trustedProxyOrigins = [], fetch: fetcher = globalThis.fetch }) {
     if (!(dispatcher instanceof ToolDispatcher) || typeof fetcher !== 'function') throw new TypeError('Dispatcher and fetch required');
-    this.direct = dispatcher.mode === 'local';
+    this.direct = dispatcher.mode === 'local'; this.tools = this.direct ? DIRECT_BRAIN_TOOLS : FIRM_BRAIN_TOOLS;
     if (this.direct ? proxyUrl !== undefined || trustedProxyOrigins.length : directUrl !== undefined || tokenEnv !== undefined) throw new TypeError(this.direct ? 'Without Kognita, give the Kognos server as url' : 'With Kognita, Kognos is reached only through proxyUrl');
     this.dispatcher = dispatcher; this.profile = createEnvironmentProfile(profile); const url = validateEgressUrl(this.direct ? directUrl : proxyUrl, this.profile); this.#env = env; this.tokenEnv = keyName(tokenEnv, url.href); if (url.search || url.hash || !this.direct && ![new URL(dispatcher.url).origin, ...trustedProxyOrigins.map(origin => new URL(origin).origin)].includes(url.origin)) throw new Error('Untrusted proxy URL'); this.proxyUrl = url.href; this.profileHash = createHash('sha256').update(JSON.stringify([this.profile.profileHash, url.origin + url.pathname])).digest('hex'); this.fetch = fetcher; this.sessions = new Map(); this.activeSessions = new Set();
   }
   async call(toolName, args, context, approval) {
     if (this.direct && context) context = { ...context, workloadToken: localToken('local', context.workloadToken) };
-    if (!FIRM_BRAIN_TOOLS.includes(toolName)) throw new Error('Tool is not allowed');
+    if (!this.tools.includes(toolName)) throw new Error('Tool is not allowed');
     if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
     // No runtime ends a direct call's run, so its session stays cached but evictable unless holdRun pins it.
     const key = JSON.stringify([context.runId, context.agentId, context.principalId ?? null]); const held = this.liveRuns?.has(key);
     try { return await this.dispatcher.dispatch({ toolName, args, context, approval }); } finally { if (!held) this.liveRuns?.delete(key); }
   }
   register() {
-    for (const name of FIRM_BRAIN_TOOLS) if (this.dispatcher.handlers.has(name)) throw new Error('Duplicate tool registration');
-    for (const name of FIRM_BRAIN_TOOLS) this.dispatcher.register(name, (args, context) => this.#invoke(name, args, context), this.profileHash, (args, context) => {
+    for (const name of this.tools) if (this.dispatcher.handlers.has(name)) throw new Error('Duplicate tool registration');
+    for (const name of this.tools) this.dispatcher.register(name, (args, context) => this.#invoke(name, args, context), this.profileHash, (args, context) => {
       if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
       validateArgs(name, args, context, this.profile.maxFileBytes);
     }, (args, context) => name === 'get_context_pack' && args.purpose === undefined ? { ...args, purpose: context.purpose } : args, { bindingType: 'remote' });
@@ -168,14 +171,16 @@ export class KognosClient {
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('MCP request timed out')); }, this.profile.timeoutMs); });
     try {
       return await Promise.race([timeout, (async () => {
-        const id = randomUUID(); const meta = Object.fromEntries(['runId', 'sessionId', 'agentId', 'subject', 'purpose', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions'].filter(k => context[k] !== undefined).map(k => [k, context[k]])); if (context.lineage?.rootRunId) meta.rootRunId = context.lineage.rootRunId; for (const key of this.direct ? ['idempotencyKey'] : ['decisionId', 'evidenceId', 'argumentsHash', 'approvalId', 'idempotencyKey']) if (context.governance?.[key] !== undefined) meta[key] = context.governance[key]; const callArgs = args; const accessToken = this.direct ? readKey(this.tokenEnv, this.#env) : context.workloadToken; const identity = this.direct ? {} : { ...contextHeaders({ ...context, workloadToken: undefined }), 'X-Kognita-Purpose': context.purpose }; const sessionKey = JSON.stringify([context.runId, context.agentId, context.principalId ?? null]); this.activeSessions.add(sessionKey); const sessionId = this.sessions.get(sessionKey); const response = await this.fetch(url.href, { method: 'POST', redirect: 'error', signal: controller.signal, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION, ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}), ...identity, ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: callArgs, _meta: meta } }) });
+        const id = randomUUID(); const meta = Object.fromEntries(['runId', 'sessionId', 'agentId', 'subject', 'purpose', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions'].filter(k => context[k] !== undefined).map(k => [k, context[k]])); if (context.lineage?.rootRunId) meta.rootRunId = context.lineage.rootRunId; if (this.direct && meta.lineage) meta.lineage = Object.fromEntries(Object.entries(meta.lineage).filter(([key]) => !['parentDecisionId', 'parentEvidenceId'].includes(key))); for (const key of this.direct ? ['idempotencyKey'] : ['decisionId', 'evidenceId', 'argumentsHash', 'approvalId', 'idempotencyKey']) if (context.governance?.[key] !== undefined) meta[key] = context.governance[key]; const callArgs = args; const accessToken = this.direct ? readKey(this.tokenEnv, this.#env) : context.workloadToken; const identity = this.direct ? {} : { ...contextHeaders({ ...context, workloadToken: undefined }), 'X-Kognita-Purpose': context.purpose }; const sessionKey = JSON.stringify([context.runId, context.agentId, context.principalId ?? null]); this.activeSessions.add(sessionKey); const sessionId = this.sessions.get(sessionKey); const response = await this.fetch(url.href, { method: 'POST', redirect: 'error', signal: controller.signal, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION, ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}), ...identity, ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: callArgs, _meta: meta } }) });
         if (response.status === 404) { this.sessions.delete(sessionKey); this.liveRuns?.delete(sessionKey); } else { const session = response.headers.get('mcp-session-id'); if (session) { this.sessions.delete(sessionKey); this.sessions.set(sessionKey, session); this.liveRuns ??= new Set(); this.liveRuns.add(sessionKey); while (this.sessions.size > 64) { const oldest = [...this.sessions.keys()].find(key => !this.activeSessions.has(key) && !this.liveRuns.has(key)); if (!oldest) break; this.sessions.delete(oldest); } } }
         let size = 0; const chunks = []; if (response.body) for await (const chunk of response.body) { size += chunk.length; if (size > this.profile.maxOutputBytes) throw new Error('MCP response exceeds limit'); chunks.push(Buffer.from(chunk)); }
         let data; const raw = Buffer.concat(chunks).toString('utf8'); try { if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) { const messages = raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(JSON.parse); data = messages.find(message => message.id === id); } else data = JSON.parse(raw); } catch { governanceOutcome(undefined, response.status); throw new Error('Invalid MCP response'); } governanceOutcome(data, response.status); if (!response.ok) throw new Error('MCP request failed');
+        // Alone, Kognos says why it refused, so that the agent can correct its call.
+        if (this.direct && data?.result?.isError === true) { const reason = data.result.content?.[0]?.text; if (typeof reason === 'string') throw Object.assign(new Error(scrubSecrets(reason, [accessToken]).slice(0, 300)), { refusal: true }); }
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result') || data.result?.isError) throw new Error('MCP request failed');
         const result = scrubSecrets(data.result, [accessToken]); return { result, sourceCitations: citations(result) };
       })()]);
-    } catch (error) { if (error.governanceOutcome) throw error; throw new Error('Kognos MCP request failed'); } finally { this.activeSessions.delete(JSON.stringify([context.runId, context.agentId, context.principalId ?? null])); clearTimeout(timer); controller.abort(); }
+    } catch (error) { if (this.direct ? error.refusal : error.governanceOutcome) throw error; throw new Error('Kognos MCP request failed'); } finally { this.activeSessions.delete(JSON.stringify([context.runId, context.agentId, context.principalId ?? null])); clearTimeout(timer); controller.abort(); }
   }
 }
 export function registerKognosTools(dispatcher, options) {
@@ -183,5 +188,5 @@ export function registerKognosTools(dispatcher, options) {
   client.register();
   const previous = dispatcher.releaseRun?.bind(dispatcher);
   dispatcher.releaseRun = runId => { previous?.(runId); client.releaseRun(runId); };
-  return FIRM_BRAIN_TOOLS.map(name => ({ type: 'function', function: { name, description: `${client.direct ? '' : 'Governed '}Firm Brain ${name}`, parameters: { type: 'object', properties: schemas[name][0], required: schemas[name][1], additionalProperties: false } } }));
+  return client.tools.map(name => ({ type: 'function', function: { name, description: `${client.direct ? '' : 'Governed '}Firm Brain ${name}`, parameters: { type: 'object', properties: schemas[name][0], required: schemas[name][1], additionalProperties: false } } }));
 }

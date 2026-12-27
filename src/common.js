@@ -24,8 +24,9 @@ export function keyName(name, url) {
 export function readKey(name, env) {
   if (!name) return undefined;
   const key = env[name];
-  if (typeof key !== 'string' || !key.trim() || /[\r\n]/.test(key)) throw new Error(`Environment variable ${name} is not set`);
-  return key;
+  // The name is left out, in case someone gave the key itself as the name.
+  if (typeof key !== 'string' || !key.trim() || /[\r\n]/.test(key)) throw new Error('The environment variable named for this key is not set');
+  return key.trim();
 }
 export function contextHeaders(context = {}) {
   const headers = {};

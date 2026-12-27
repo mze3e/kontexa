@@ -5,10 +5,23 @@ import { keyName, readKey, rejectCredentials, request, validateUrl } from './com
 import { ModelClient } from './gateway.js';
 import { ToolDispatcher } from './dispatcher.js';
 import { InMemoryCheckpointStore } from './checkpoints.js';
+import { scrubSecrets } from './secrets.js';
 
 const BINDING = ['decisionId', 'evidenceId', 'runId', 'agentId', 'toolName', 'argumentsHash'];
 // The runtime needs a value in every reference. This one says what it is.
 const localReferences = rule => ({ decisionId: `local:${randomUUID()}`, evidenceId: `not-evidence:${randomUUID()}`, citations: [rule] });
+
+// A tool call holds its arguments as JSON inside a string, where the key can be spelled with escapes.
+function withoutKey(data, key) {
+  const clean = scrubSecrets(data, [key]);
+  for (const choice of Array.isArray(clean?.choices) ? clean.choices : []) for (const call of Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : []) {
+    if (typeof call?.function?.arguments !== 'string') continue;
+    let args; try { args = JSON.parse(call.function.arguments); } catch { continue; }
+    call.function.arguments = JSON.stringify(scrubSecrets(args, [key]));
+  }
+  return clean;
+}
+const sameName = (a, b) => a.normalize('NFKC').trim().toLowerCase() === b.normalize('NFKC').trim().toLowerCase();
 
 export class LocalModelError extends Error { constructor(message) { super(message); this.name = 'LocalModelError'; } }
 export class LocalModelClient extends ModelClient {
@@ -26,8 +39,8 @@ export class LocalModelClient extends ModelClient {
     const key = readKey(this.apiKeyEnv, this.#env); let response;
     try { response = await request(`${this.url}${path}`, { ...options, headers: { ...options.headers, ...(key ? { Authorization: `Bearer ${key}` } : {}) } }, this.timeoutMs); } catch { throw new LocalModelError('Model request failed'); }
     if (!response.ok) throw new LocalModelError(`Model returned HTTP ${response.status}`);
-    const text = await response.text();
-    try { return JSON.parse(key ? text.split(key).join('[redacted]') : text); } catch { throw new LocalModelError('Invalid model response'); }
+    let data; try { data = await response.json(); } catch { throw new LocalModelError('Invalid model response'); }
+    return key ? withoutKey(data, key) : data;
   }
   async complete(body) {
     rejectCredentials(body);
@@ -69,13 +82,13 @@ export class LocalApprovals {
   async decide(request) {
     const record = await this.#find(request);
     const { approver, decision } = request;
-    if (typeof approver !== 'string' || !approver.trim() || approver === record.agentId) throw new Error('A named person must decide');
+    if (typeof approver !== 'string' || !approver.trim() || sameName(approver, record.agentId)) throw new Error('A named person must decide');
     if (!['approve', 'deny'].includes(decision)) throw new TypeError('Invalid decision');
     if (Date.parse(record.expiresAt) <= Date.now()) throw new Error('Approval expired');
     if (record.status === 'pending') await (decision === 'approve' ? this.store.markApproved(record.checkpointId, { approver }) : this.store.markClosed(record.checkpointId, 'denied', { approver }));
-    // The same answer can be repeated after a crash between this record and the checkpoint.
-    else if (record.resolution?.approver !== approver || record.status !== { approve: 'approved', deny: 'denied' }[decision]) throw new Error('Approval is already decided');
-    return { approvalId: record.checkpointId, ...Object.fromEntries(BINDING.map(key => [key, record[key]])), decision, approver, accepted: true };
+    // After a crash between this record and the checkpoint, anyone can finish the same answer. The first name stays.
+    else if (record.status !== { approve: 'approved', deny: 'denied' }[decision]) throw new Error('Approval is already decided');
+    return { approvalId: record.checkpointId, ...Object.fromEntries(BINDING.map(key => [key, record[key]])), decision, approver: record.status === 'pending' ? approver : record.resolution.approver, accepted: true };
   }
   async use(approvalId) { await this.store.claimResuming(approvalId); await this.store.markResumed(approvalId, {}); }
 }
@@ -89,9 +102,9 @@ function names(value, field) {
 export class LocalToolDispatcher extends ToolDispatcher {
   constructor(config = {}) {
     super(config); rejectCredentials(config);
-    this.alwaysDo = names(config.alwaysDo ?? [], 'alwaysDo'); this.askFirst = names(config.askFirst ?? [], 'askFirst');
+    const rules = { alwaysDo: names(config.alwaysDo ?? [], 'alwaysDo'), askFirst: names(config.askFirst ?? [], 'askFirst'), approvals: config.approvals ?? new LocalApprovals() };
+    for (const [key, value] of Object.entries(rules)) Object.defineProperty(this, key, { value, enumerable: true });
     if (this.askFirst.some(name => this.alwaysDo.includes(name))) throw new TypeError('A tool cannot be in both alwaysDo and askFirst');
-    this.approvals = config.approvals ?? new LocalApprovals();
     if (!(this.approvals instanceof LocalApprovals)) throw new TypeError('Local approvals required');
   }
   get mode() { return 'local'; }

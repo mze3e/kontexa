@@ -3,11 +3,11 @@ import { ToolDispatcher, argumentsHash } from './dispatcher.js';
 import { randomUUID } from 'node:crypto';
 import { relative, isAbsolute } from 'node:path';
 import { createEnvironmentProfile } from './sandbox.js';
-import { decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
+import { checkApprovals, decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
 import { approvalCloser, withSpentSteps } from './checkpoints.js';
 import { outcomeToBoundary } from './evolve.js';
 export class DelegationRunner {
-  constructor({ dispatcher, runtime, checkpointStore, approvalAdapter, maxDelegationDepth = 2, hardStepCeiling = 100 }) { if (!(dispatcher instanceof ToolDispatcher) || !(runtime instanceof GovernedRuntime) || !Number.isSafeInteger(maxDelegationDepth) || maxDelegationDepth < 1 || !Number.isSafeInteger(hardStepCeiling) || hardStepCeiling < 1) throw new TypeError('Invalid delegation configuration'); sameMode(runtime, dispatcher); Object.assign(this, { dispatcher, runtime, checkpointStore: checkpointStore ?? runtime.checkpointStore, approvalAdapter: approvalAdapter ?? runtime.approvalAdapter, maxDelegationDepth, hardStepCeiling, runtimes: [runtime] }); runtime.settledReservations ??= new Map(); runtime.resumingChildren ??= new Map(); }
+  constructor({ dispatcher, runtime, checkpointStore, approvalAdapter, maxDelegationDepth = 2, hardStepCeiling = 100 }) { if (!(dispatcher instanceof ToolDispatcher) || !(runtime instanceof GovernedRuntime) || !Number.isSafeInteger(maxDelegationDepth) || maxDelegationDepth < 1 || !Number.isSafeInteger(hardStepCeiling) || hardStepCeiling < 1) throw new TypeError('Invalid delegation configuration'); sameMode(runtime, dispatcher); Object.assign(this, { dispatcher, runtime, checkpointStore: checkpointStore ?? runtime.checkpointStore, approvalAdapter: checkApprovals(runtime.mode, runtime.dispatcher.approvals, approvalAdapter ?? runtime.approvalAdapter), maxDelegationDepth, hardStepCeiling, runtimes: [runtime] }); runtime.settledReservations ??= new Map(); runtime.resumingChildren ??= new Map(); }
   getActiveRunHandle(runId) { for (const runtime of this.runtimes) { const handle = runtime.getActiveRunHandle(runId); if (handle) return handle; } }
   ownerRuntime(handle) { return this.runtimes.find(runtime => runtime.getActiveRunHandle(handle.runId) === handle); }
   async delegate({ parentHandle, parent: suppliedParent, child, workloadToken, tokenExpiresAt, childWorkloadToken, childTokenExpiresAt }) {

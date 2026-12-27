@@ -1,3 +1,4 @@
+import { checkApprovals } from './step5-common.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { AUTHORITY_LEVELS } from './evolve.js';
@@ -56,7 +57,13 @@ function recordLineage(record) { return record?.resumePayload?.context?.lineage 
 export class ApprovalInbox {
   constructor({ checkpointStore, gateway, approvalAdapter, resume, runtime, workloadTokenProvider, routineRunner, delegationRunner }) {
     if (!checkpointStore || (!gateway && !approvalAdapter)) throw new TypeError('Checkpoint store and approval adapter required');
-    Object.assign(this, { checkpointStore, approvalAdapter: approvalAdapter ?? (gateway.mode === 'local' ? runtime?.approvalAdapter ?? routineRunner?.runtime?.approvalAdapter ?? delegationRunner?.runtime?.approvalAdapter : new GatewayApprovalAdapter(gateway)), workloadTokenProvider, routineRunner, delegationRunner, runtime: runtime ?? routineRunner?.runtime ?? delegationRunner?.runtime });
+    const runtimes = [runtime, routineRunner?.runtime, delegationRunner?.runtime].filter(Boolean);
+    const mode = gateway?.mode ?? runtimes[0]?.mode ?? approvalAdapter?.mode ?? 'kognita';
+    const own = runtimes[0]?.dispatcher?.approvals ?? (runtimes.length ? undefined : approvalAdapter);
+    if (runtimes.some(item => (item.mode ?? 'kognita') !== mode || (mode === 'local' && item.dispatcher.approvals !== own))) throw new TypeError('The approvals do not match the connection mode');
+    approvalAdapter = checkApprovals(mode, own, approvalAdapter ?? (mode === 'local' ? own : new GatewayApprovalAdapter(gateway)));
+    if (mode === 'local' && approvalAdapter.mode !== 'local') throw new TypeError('The approvals do not match the connection mode');
+    Object.assign(this, { checkpointStore, approvalAdapter, workloadTokenProvider, routineRunner, delegationRunner, runtime: runtime ?? routineRunner?.runtime ?? delegationRunner?.runtime });
     this.customResume = typeof resume === 'function';
     this.resume = resume ?? (this.runtime ? (id, proof) => this.#resumeRecord(id, proof) : undefined);
   }

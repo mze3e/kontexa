@@ -1,6 +1,6 @@
 import type { ApprovalAdapter, ApprovalRequest, ApprovalResult } from './approvals.js';
 import type { CheckpointStore } from './checkpoints.js';
-import type { ToolDispatcher } from './dispatcher.js';
+import type { DecisionRequest, ToolDispatcher } from './dispatcher.js';
 import type { ModelClient } from './gateway.js';
 export declare class LocalModelError extends Error {}
 export declare class LocalModelClient extends ModelClient {
@@ -18,6 +18,7 @@ export declare class LocalApprovals implements ApprovalAdapter {
 }
 export declare class LocalToolDispatcher extends ToolDispatcher {
   constructor(config?: { alwaysDo?: readonly string[]; askFirst?: readonly string[]; approvals?: LocalApprovals; timeoutMs?: number });
-  readonly mode: 'local'; readonly alwaysDo: readonly string[]; readonly askFirst: readonly string[]; approvals: LocalApprovals;
+  readonly mode: 'local'; readonly alwaysDo: readonly string[]; readonly askFirst: readonly string[]; readonly approvals: LocalApprovals;
   fork(): LocalToolDispatcher;
+  decision(request: DecisionRequest): Promise<unknown>;
 }
