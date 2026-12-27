@@ -41,6 +41,34 @@ Connecting Kognita is a change of configuration, not of code. Three rules keep t
 
 The claim "every action goes through Kognita" is then true only in the second mode, and the README and plan must say so.
 
+### The allowed connections
+
+| Setup | Model calls | Tool servers | Kognos |
+|---|---|---|---|
+| Any agent with Kognos, no Kognita | The agent's own business | The agent's own business | Direct, over MCP, to store and retrieve |
+| Kontexa alone | Direct | Direct | Direct, if used at all |
+| Kontexa with Kognita | Only through Kognita | Only through Kognita | Only through Kognita |
+
+There is no setup in which Kognita is connected and some calls go around it.
+
+### What makes the last row hold
+
+Kontexa's code refusing to call anything else is not enough, because an agent that can run a shell command can open its own connection. Three things outside Kontexa's code close that:
+
+1. **No keys.** Kontexa holds only its own Kognita credential. Kognita holds the model and tool credentials.
+2. **No route.** The deployment lets Kontexa and its tools reach only Kognita on the network.
+3. **No other door.** The tool servers, and Kognos, accept calls only from Kognita.
+
+`kontexa doctor` should test the first two at startup, and the run should not start if either fails.
+
+### Kognos without Kognita
+
+- Kognos needs its own MCP server. It has none today.
+- An agent can store and retrieve directly. Each stored note records which agent wrote it and that it is unverified.
+- Access is set in the server's configuration, never by what the agent claims about itself.
+- A vault is either open to direct connections or connected to Kognita, never both. Otherwise an ungoverned agent could write what a governed agent later reads as approved.
+- When a vault is connected to Kognita later, notes stored before that stay marked unverified until someone approves them.
+
 ## The one principle, with Kognita
 
 **Kognita either performs an action or releases it. Kontexa never performs an action because it was told "allowed".**
