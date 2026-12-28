@@ -305,7 +305,7 @@ export class GovernedRuntime {
     } }); } catch (error) { if ((beforeHandler && error.validationFailed) || (!error.handlerFailed && !error.validationFailed)) throw error; result = { status: 'executed', failed: true, result: { error: error.message, ...(this.mode === 'local' ? {} : eventRefs(error)) }, ...eventRefs(error) }; }
     if (result.status === 'executed') {
       if (afterHandler) await afterHandler();
-      this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, ...(result.failed ? { error: result.result } : {}), ...eventRefs(result), ...(Array.isArray(result.result?.sourceCitations) ? { sourceCitations: result.result.sourceCitations } : {}) });
+      this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, ...(result.failed ? { error: result.result } : {}), ...eventRefs(result), ...(Array.isArray(result.result?.sourceCitations) ? { sourceCitations: this.mode === 'local' ? JSON.parse(JSON.stringify(result.result.sourceCitations, withoutReferences)).filter(item => item !== null) : result.result.sourceCitations } : {}) });
       state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result, this.mode === 'local' ? withoutReferences : undefined) ?? 'null' });
     }
     return result;
@@ -360,6 +360,7 @@ function localLineage({ parentEvidenceId: _parentEvidenceId, ...lineage }) { ret
 const PLACEHOLDER = /(?:local|not-evidence):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
 function withoutReferences(key, value) {
   if (key === 'citations' && typeof this.evidenceId === 'string' && this.evidenceId.startsWith('not-evidence:')) return undefined;
+  if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).some(name => name.search(PLACEHOLDER) !== -1)) return Object.fromEntries(Object.entries(value).map(([name, item]) => [name.replace(PLACEHOLDER, ''), item]));
   if (typeof value !== 'string') return value;
   const clean = value.replace(PLACEHOLDER, '');
   return clean || !value ? clean : undefined;

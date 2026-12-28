@@ -324,3 +324,40 @@ test('a store of your own may hold the approvals of runs kept in a file', async 
   const checkpointStore = new k.FileCheckpointStore(join(folder, 'runs.json'));
   assert((await alone(t, [], { approvals: new k.LocalApprovals({ store: own }) }, { checkpointStore })).runtime);
 });
+
+test('a key hidden in JSON inside JSON is removed, and other text is kept as it was', async t => {
+  const escape = value => [...value].map(c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('');
+  const kept = '{ "a": 1.0 }'; const hidden = JSON.stringify({ body: `{"token":"${escape(ENV.PROVIDER_KEY)}"}` });
+  const model = await serve(t, () => [200, calls(['x', { inner: hidden }])]); const client = new k.LocalModelClient({ baseUrl: model.url, apiKeyEnv: 'PROVIDER_KEY', env: ENV });
+  const args = JSON.parse((await client.complete({ model: 'm', messages: [] })).choices[0].message.tool_calls[0].function.arguments);
+  assert.equal(JSON.parse(JSON.parse(args.inner).body).token, '[REDACTED]');
+  assert.deepEqual(k.scrubSecrets([kept, '{broken'], ['secret'], { nested: true }), [kept, '{broken']);
+  const kognos = await serve(t, body => [200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: `{"citations":["${escape(ENV.KOGNOS_TOKEN)}"]}` }] } }]);
+  const run = await alone(t, [calls(['whoami', {}])], { alwaysDo: ['whoami'] });
+  k.registerKognosTools(run.dispatcher, { url: `${kognos.url}/mcp`, tokenEnv: 'KOGNOS_TOKEN', env: ENV, profile: { workspaceRoot: tmpdir(), allowedHosts: [new URL(kognos.url).host], allowedSchemes: ['http:'], allowPrivateNetwork: true } });
+  await run.runtime.run(input); const seen = JSON.stringify([run.events, run.model.seen]);
+  assert(seen.includes('[REDACTED]')); assert(!seen.includes(ENV.KOGNOS_TOKEN)); assert(!seen.includes('u006b'));
+});
+
+test('references used as names or citations do not leave a local run', async t => {
+  const { model, dispatcher, runtime, events } = await alone(t, [calls(['read', {}])], { alwaysDo: ['read'] });
+  dispatcher.register('read', (_args, { governance }) => ({ [governance.evidenceId]: 'value', sourceCitations: [governance.evidenceId, 'note.md'] }));
+  await runtime.run(input);
+  assert(!JSON.stringify([events, model.seen]).includes('not-evidence:'));
+  assert.deepEqual(events.find(event => event.type === 'TOOL_CALL_END').sourceCitations, ['note.md']);
+});
+
+test('the first answer to a local approval stays, also when two people answer at once', async () => {
+  const approvals = new k.LocalApprovals(); const binding = { decisionId: 'd', evidenceId: 'e', runId: 'r', agentId: 'agent', toolName: 't', argumentsHash: 'h' };
+  const { approvalId } = await approvals.open(binding);
+  const results = await Promise.allSettled([['approve', 'Dana'], ['deny', 'Lee']].map(([decision, approver]) => approvals.decide({ ...binding, approvalId, decision, approver })));
+  assert.deepEqual(results.map(result => result.status), ['fulfilled', 'rejected']);
+  assert.equal((await approvals.verify({ ...binding, approvalId })).approver, 'Dana');
+});
+
+test('a key name or an approval store is not mistaken for a key', () => {
+  const store = Object.assign(new k.InMemoryCheckpointStore(), { client: { password: 'x' } });
+  new k.LocalModelClient({ baseUrl: 'https://models.example/v1', apiKeyEnv: 'OPENAI_API_KEY', env: { OPENAI_API_KEY: 'x' } });
+  new k.LocalToolDispatcher({ approvals: new k.LocalApprovals({ store }) });
+  assert.throws(() => new k.LocalModelClient({ baseUrl: 'https://models.example/v1', apiKey: 'x' }), /Standing credential/);
+});

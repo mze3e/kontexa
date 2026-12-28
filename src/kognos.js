@@ -176,9 +176,9 @@ export class KognosClient {
         let size = 0; const chunks = []; if (response.body) for await (const chunk of response.body) { size += chunk.length; if (size > this.profile.maxOutputBytes) throw new Error('MCP response exceeds limit'); chunks.push(Buffer.from(chunk)); }
         let data; const raw = Buffer.concat(chunks).toString('utf8'); try { if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) { const messages = raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(JSON.parse); data = messages.find(message => message.id === id); } else data = JSON.parse(raw); } catch { governanceOutcome(undefined, response.status); throw new Error('Invalid MCP response'); } governanceOutcome(data, response.status); if (!response.ok) throw new Error('MCP request failed');
         // Alone, Kognos says why it refused, so that the agent can correct its call.
-        if (this.direct && data?.result?.isError === true) { const reason = data.result.content?.[0]?.text; if (typeof reason === 'string') throw Object.assign(new Error(scrubSecrets(reason, [accessToken]).slice(0, 300)), { refusal: true }); }
+        if (this.direct && data?.result?.isError === true) { const reason = data.result.content?.[0]?.text; if (typeof reason === 'string') throw Object.assign(new Error(scrubSecrets(reason, [accessToken], { nested: true }).slice(0, 300)), { refusal: true }); }
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result') || data.result?.isError) throw new Error('MCP request failed');
-        const result = scrubSecrets(data.result, [accessToken]); return { result, sourceCitations: citations(result) };
+        const result = scrubSecrets(data.result, [accessToken], { nested: true }); return { result, sourceCitations: citations(result) };
       })()]);
     } catch (error) { if (this.direct ? error.refusal : error.governanceOutcome) throw error; throw new Error('Kognos MCP request failed'); } finally { this.activeSessions.delete(JSON.stringify([context.runId, context.agentId, context.principalId ?? null])); clearTimeout(timer); controller.abort(); }
   }

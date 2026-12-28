@@ -7,8 +7,8 @@ export declare class KognitaGatewayError extends Error {}
 export type ConnectionMode = 'kognita' | 'local';
 export declare abstract class ModelClient {
   readonly mode: ConnectionMode; url: string; timeoutMs: number;
-  complete(body: { model: string; messages: ModelMessage[]; [key: string]: unknown }, context?: RunContext): Promise<Completion>;
-  health(): Promise<true>;
+  abstract complete(body: { model: string; messages: ModelMessage[]; [key: string]: unknown }, context?: RunContext): Promise<Completion>;
+  abstract health(): Promise<true>;
 }
 export declare class KognitaGatewayClient extends ModelClient {
   readonly mode: 'kognita';

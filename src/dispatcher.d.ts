@@ -8,8 +8,9 @@ export declare class GovernedToolError extends Error { constructor(message: stri
 export declare function argumentsHash(args: unknown): string;
 export interface DecisionRequest { toolName: string; args: unknown; hash: string; context: RunContext; profileHash?: string; approval?: ApprovalDecision }
 export declare abstract class ToolDispatcher {
+  constructor(config?: { timeoutMs?: number });
   readonly mode: ConnectionMode; timeoutMs: number;
-  fork(): ToolDispatcher;
+  abstract fork(): ToolDispatcher;
   abstract decision(request: DecisionRequest): Promise<unknown>;
   register(name: string, handler: (args: unknown, context: RunContext) => unknown | Promise<unknown>, profileHash?: string, validate?: (args: unknown, context: RunContext) => void, normalize?: (args: unknown, context: RunContext) => unknown, binding?: { bindingType?: string; rebind?: (profile: import('./sandbox.js').EnvironmentProfile) => { handler: (args: unknown, context: RunContext) => unknown | Promise<unknown>; profileHash?: string; validate?: (args: unknown, context: RunContext) => void; normalize?: (args: unknown, context: RunContext) => unknown }; requiredPermissions?: string[]; requiredScopes?: string[] }): void;
   dispatch(input: { toolName: string; args: unknown; context: RunContext; approval?: ApprovalDecision; beforeHandler?: () => void | Promise<void>; onDecision?: (refs: DecisionReferences) => void }): Promise<ToolResult>;

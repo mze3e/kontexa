@@ -11,16 +11,6 @@ const BINDING = ['decisionId', 'evidenceId', 'runId', 'agentId', 'toolName', 'ar
 // The runtime needs a value in every reference. This one says what it is.
 const localReferences = rule => ({ decisionId: `local:${randomUUID()}`, evidenceId: `not-evidence:${randomUUID()}`, citations: [rule] });
 
-// A tool call holds its arguments as JSON inside a string, where the key can be spelled with escapes.
-function withoutKey(data, key) {
-  const clean = scrubSecrets(data, [key]);
-  for (const choice of Array.isArray(clean?.choices) ? clean.choices : []) for (const call of Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : []) {
-    if (typeof call?.function?.arguments !== 'string') continue;
-    let args; try { args = JSON.parse(call.function.arguments); } catch { continue; }
-    call.function.arguments = JSON.stringify(scrubSecrets(args, [key]));
-  }
-  return clean;
-}
 const plainName = name => name.normalize('NFKC').replace(/[\p{Cf}\p{Cc}\s]/gu, '').toLowerCase();
 const sameName = (a, b) => plainName(a) === plainName(b);
 
@@ -28,11 +18,12 @@ export class LocalModelError extends Error { constructor(message) { super(messag
 export class LocalModelClient extends ModelClient {
   #env;
   constructor(config = {}) {
-    super(); rejectCredentials(config);
+    const { env, ...settings } = config;
+    super(); rejectCredentials(settings);
     try { this.url = validateUrl(config.baseUrl); } catch { throw new LocalModelError('Invalid model URL'); }
     this.timeoutMs = config.timeoutMs ?? 60000;
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new LocalModelError('Invalid timeout');
-    this.apiKeyEnv = keyName(config.apiKeyEnv, this.url); this.#env = config.env ?? process.env;
+    this.apiKeyEnv = keyName(config.apiKeyEnv, this.url); this.#env = env ?? process.env;
   }
   get mode() { return 'local'; }
   // Errors name the status only. A provider can repeat the key in an error body.
@@ -41,7 +32,7 @@ export class LocalModelClient extends ModelClient {
     try { response = await request(`${this.url}${path}`, { ...options, headers: { ...options.headers, ...(key ? { Authorization: `Bearer ${key}` } : {}) } }, this.timeoutMs); } catch { throw new LocalModelError('Model request failed'); }
     if (!response.ok) throw new LocalModelError(`Model returned HTTP ${response.status}`);
     let data; try { data = await response.json(); } catch { throw new LocalModelError('Invalid model response'); }
-    return key ? withoutKey(data, key) : data;
+    return key ? scrubSecrets(data, [key], { nested: true }) : data;
   }
   async complete(body) {
     rejectCredentials(body);
@@ -102,8 +93,9 @@ function names(value, field) {
 // routine.trigger and agent.delegate.
 export class LocalToolDispatcher extends ToolDispatcher {
   constructor(config = {}) {
-    super(config); rejectCredentials(config);
-    const rules = { alwaysDo: names(config.alwaysDo ?? [], 'alwaysDo'), askFirst: names(config.askFirst ?? [], 'askFirst'), approvals: config.approvals ?? new LocalApprovals() };
+    const { approvals, ...settings } = config;
+    super(config); rejectCredentials(settings);
+    const rules = { alwaysDo: names(config.alwaysDo ?? [], 'alwaysDo'), askFirst: names(config.askFirst ?? [], 'askFirst'), approvals: approvals ?? new LocalApprovals() };
     for (const [key, value] of Object.entries(rules)) Object.defineProperty(this, key, { value, enumerable: true });
     if (this.askFirst.some(name => this.alwaysDo.includes(name))) throw new TypeError('A tool cannot be in both alwaysDo and askFirst');
     if (!(this.approvals instanceof LocalApprovals)) throw new TypeError('Local approvals required');

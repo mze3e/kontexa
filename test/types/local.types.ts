@@ -1,5 +1,5 @@
 // Compile-only checks for the local mode declarations. Run as in step5.types.ts.
-import { GovernedRuntime, GovernedToolDispatcher, KognitaGatewayClient, LocalApprovals, LocalModelClient, LocalToolDispatcher, registerKognosTools } from '../../src/index.js';
+import { GovernedRuntime, GovernedToolDispatcher, KognitaGatewayClient, LocalApprovals, LocalModelClient, LocalToolDispatcher, ModelClient, registerKognosTools, ToolDispatcher } from '../../src/index.js';
 import type { AgentManifest, ConnectionMode, EnvironmentProfileOptions } from '../../src/index.js';
 
 declare const manifest: AgentManifest;
@@ -15,3 +15,9 @@ new LocalModelClient({ baseUrl: 'https://models.example/v1', apiKey: 'x' });
 registerKognosTools(dispatcher, { url: 'https://kognos.example/mcp', tokenEnv: 'KOGNOS_TOKEN', profile });
 // @ts-expect-error a direct address and a proxy cannot both be given
 registerKognosTools(dispatcher, { url: 'https://kognos.example/mcp', proxyUrl: 'https://k.example/mcp', profile });
+class OwnTools extends ToolDispatcher { readonly mode = 'local'; constructor() { super({ timeoutMs: 50 }); } fork() { return new OwnTools(); } async decision() { return {}; } }
+new OwnTools();
+// @ts-expect-error a tool connection must supply fork()
+class NoFork extends ToolDispatcher { readonly mode = 'local'; async decision() { return {}; } }
+// @ts-expect-error a model connection must supply complete() and health()
+class NoCalls extends ModelClient { readonly mode = 'local'; }
