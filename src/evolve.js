@@ -11,6 +11,13 @@ export function strongestOutcome(values) {
   if (!Array.isArray(values) || values.length === 0) throw new TypeError('Outcomes are required');
   return values.map(normalizeOutcome).sort((a, b) => OUTCOME_PRECEDENCE.indexOf(a) - OUTCOME_PRECEDENCE.indexOf(b))[0];
 }
+// Kognita can state its outcome beside the governance block or inside it. The strictest one counts.
+export function statedOutcomes(data) {
+  return [data, data?.governance].flatMap(part => {
+    if (part?.outcomes !== undefined && !Array.isArray(part.outcomes)) throw new TypeError('Invalid Kognita outcomes');
+    return [...(part?.outcome === undefined ? [] : [part.outcome]), ...(part?.outcomes ?? [])];
+  });
+}
 export function outcomeToBoundary(value) { return BOUNDARY_TIERS[normalizeOutcome(value)]; }
 export function boundaryToOutcome(value) {
   const entry = Object.entries(BOUNDARY_TIERS).find(([, label]) => label === value);

@@ -1,0 +1,138 @@
+# How Kontexa and Kognita talk: proposal
+
+Status: agreed in outline. Step 0 is built: Kontexa runs alone or with Kognita, never a mix. The connection to Kognita described here is not built.
+
+## What is broken
+
+Tested with Kontexa at `1e82523` against `kognita serve` from the Kognita 0.9.0 package. Kognita `main` (`6eb91c6`) was read, not run.
+
+| Part | Today | Effect |
+|---|---|---|
+| Model calls | Kontexa sends `X-Kognita-*` headers. Kognita reads `agent_name`, `agent_credential` and `delegation_id`. | Refused. |
+| Model replies | Kontexa requires a decision ID, evidence ID and citations. Kognita returns none. | Rejected even when Kognita allows the call. |
+| Tool decisions | Kontexa calls `/v1/decide`. Kognita has no such path. | No tool can run. |
+| Approvals | Kontexa calls `/v1/approvals/...`. Kognita has no such paths, and the tool proxy does not return the approval ID. | No run can be suspended and resumed. |
+| Runs | Kontexa makes up a run ID. Kognita expects a run it already knows. | Read in code, not tested: the tool proxy refuses an unknown run, and withholds sensitive answers that have none. |
+| Argument hash | The two hash the same arguments differently, for example when a name has an accent. | An approval check would fail on such text. |
+
+Kontexa's README already says that `/v1/decide` and the approval paths are not part of Kognita. It does not say that model calls fail.
+
+## Kontexa works alone, and works with Kognita
+
+Kontexa runs without Kognita. See "Running alone" in the README.
+
+Kontexa talks to two standard endpoints, and does not know what is behind them:
+
+- a model endpoint that speaks the OpenAI format
+- tool servers that speak MCP
+
+| | Alone | With Kognita |
+|---|---|---|
+| Model endpoint | Any OpenAI-compatible server | `kognita serve` |
+| Tools | The tool servers directly | The same servers, behind `kognita serve --mcp` |
+| What limits the agent | Kontexa's own tool list, step cap and human approval | Kognita's policies, budgets and approvals |
+| Record | Kontexa's run events. Not evidence, and never described as evidence. | Kognita's evidence chain |
+
+Connecting Kognita is a change of configuration, not of code. Three rules keep that safe:
+
+1. **The mode is set when Kontexa starts and shown in every run.** An agent cannot change it.
+2. **No fallback.** With Kognita configured, a failure or a reply without `governance` stops the run. Kontexa never carries on alone.
+3. **Kontexa imports nothing from Kognita.** All Kognita-specific code sits in one adapter that can be left out.
+
+The claim "every action goes through Kognita" is then true only in the second mode.
+
+### The allowed connections
+
+| Setup | Model calls | Tool servers | Kognos |
+|---|---|---|---|
+| Any agent with Kognos, no Kognita | The agent's own business | The agent's own business | Direct, over MCP, to store and retrieve |
+| Kontexa alone | Direct | Direct | Direct, if used at all |
+| Kontexa with Kognita | Only through Kognita | Only through Kognita | Only through Kognita |
+
+There is no setup in which Kognita is connected and some calls go around it.
+
+### What makes the last row hold
+
+Kontexa's code refusing to call anything else is not enough, because an agent that can run a shell command can open its own connection. Three things outside Kontexa's code close that:
+
+1. **No keys.** Kontexa holds only its own Kognita credential. Kognita holds the model and tool credentials.
+2. **No route.** The deployment lets Kontexa and its tools reach only Kognita on the network.
+3. **No other door.** The tool servers, and Kognos, accept calls only from Kognita.
+
+`kontexa doctor` should test the first two at startup, and the run should not start if either fails.
+
+### Kognos without Kognita
+
+- Kognos needs its own MCP server. It has none today.
+- An agent can store and retrieve directly. Each stored note records which agent wrote it and that it is unverified.
+- Access is set in the server's configuration, never by what the agent claims about itself.
+- A vault is either open to direct connections or connected to Kognita, never both. Otherwise an ungoverned agent could write what a governed agent later reads as approved.
+- When a vault is connected to Kognita later, notes stored before that stay marked unverified until someone approves them.
+
+## The one principle, with Kognita
+
+**Kognita either performs an action or releases it. Kontexa never performs an action because it was told "allowed".**
+
+Today's `/v1/decide` design asks Kognita for permission and then lets Kontexa run the tool itself. That control holds only while Kontexa behaves, which is governance by instruction. Kognita's tool proxy already does it the right way: the tool is contacted only after release.
+
+## Proposal
+
+Sections 1 to 4 apply when Kognita is connected.
+
+### 1. Model calls
+
+- Kontexa sends the headers Kognita reads: `agent_name`, `agent_credential`, `delegation_id`, `principal`, `purpose`, `run_id`.
+- Kognita adds a `governance` object to the reply: `decisionId`, `evidenceId`, `citations`, and `approvalId` when a person must decide. It is an extra field, so existing callers are unaffected.
+
+Setup note from testing: the delegation's data scope must name the model, or every call is denied with `S3-DELEGATION`.
+
+### 2. Tools
+
+- Every tool call goes through `kognita serve --mcp`. `/v1/decide` is removed from Kontexa.
+- Kontexa's own tools (files, shell, browser, fetch) move into a small tool server. Alone, Kontexa calls it directly. With Kognita, it sits behind the proxy.
+- With Kognita, that server must accept calls only from the proxy. Without this there is still a way around Kognita. It can be done with a shared secret or signature that Kontexa's agent process cannot read, plus network isolation.
+- The proxy returns the same `governance` object on success (in MCP's `_meta`) and on refusal (in the error data).
+- The proxy passes the tool server who is calling (agent, run, decision). Today it forwards only the request itself, so a tool server cannot keep one agent's files from another's.
+- To check before building: the proxy does not forward MCP session IDs, which some tool servers need. I have not tested it against Kognos.
+
+Delegating to a sub-agent and starting a routine are actions inside Kontexa. They should be tools behind the proxy too, with Kontexa as the server that performs them.
+
+### 3. Runs
+
+Kognita gains a call that lets an authenticated agent open a run, bound to the agent, the person, the purpose and the delegation. Kontexa uses that ID for every model and tool call, and Kognita's budgets apply to it.
+
+### 4. Approvals
+
+1. Kognita answers `HUMAN_APPROVAL` with an `approvalId`. Kontexa saves the run and stops.
+2. A named person reads and decides the approval **in Kognita**, through new read and decision calls. An agent's credential cannot use the decision call.
+3. Kontexa sends the same call again. Kognita releases it only if a live approval matches that exact request. Kognita already works this way for retries.
+
+Kognita computes and compares the argument hash. Kontexa stores what Kognita returns and stops computing its own. The Python approval bridge is retired.
+
+Kognita has no way today to check who an approver is: the approval function accepts a name. The decision call must check it.
+
+## Order of work
+
+| Step | Repository | Change | What then works |
+|---|---|---|---|
+| 0 | Kontexa | Separate the runtime from Kognita: two standard endpoints, one Kognita adapter, a fixed mode | Kontexa alone |
+| 1 | Kognita | `governance` object on model and tool replies, with approval ID | |
+| 2 | Kontexa | Right headers, read `governance`, a test against a real Kognita in CI | Model calls |
+| 3 | Kognita | Open a run | Sensitive content and run budgets |
+| 4 | Both | Tools behind the proxy, caller identity forwarded, `/v1/decide` removed | Tools |
+| 5 | Both | Approval calls with approver checks | Suspend and resume |
+
+Step 2 includes the real-Kognita test because Kontexa's current tests use a stand-in that agrees with Kontexa, which is why this went unnoticed.
+
+Everything on the Kognita side is in `kognita serve`. The core keeps its dependencies and still needs no network. Releases of both packages are yours.
+
+## Not covered here
+
+The other review findings are Kontexa-only fixes: a blocking outcome inside `governance` being ignored, routines that give the model no tools, and an approval that can be reused without a checkpoint store.
+
+## Decisions for you
+
+1. **With Kognita connected, all tools behind the proxy and no `/v1/decide`?** I recommend yes. It is more work than adding the endpoint, but the endpoint would leave Kontexa able to act without Kognita.
+2. **How does an approver prove who they are?** I recommend they sign with their own key, as you chose for policy changes, so there is one mechanism. A company sign-in token is the alternative and is easier for people to use.
+3. **Where does the Kognita work go?** It is not on the 1.0 RC1 list. I recommend keeping it out of RC1 so the regulatory work is not delayed.
+4. **Alone, may Kontexa hold a model provider key?** Today it refuses any credential. I recommend allowing one only in this mode, read from the environment and never written to a checkpoint or log.

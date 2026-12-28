@@ -1,4 +1,4 @@
-// Kontexa: open-source governed agent runtime built on Kognita.
+// Kontexa: open-source agent runtime that runs alone or governed by Kognita.
 // Part of the Kognita ecosystem. Early alpha scaffold.
 
 export const VERSION = "0.1.0";
@@ -9,7 +9,7 @@ export function describe() {
     version: VERSION,
     status: "early alpha",
     summary:
-      "Open-source governed agent runtime built on Kognita. Every model call through kognita serve, every tool call through Kognita's MCP proxy.",
+      "Open-source agent runtime. Runs alone, or governed by Kognita, where every model and tool call goes through Kognita.",
     homepage: "https://github.com/mze3e/kontexa",
   };
 }
@@ -18,6 +18,7 @@ export * from './evolve.js';
 export * from './agui.js';
 export * from './gateway.js';
 export * from './dispatcher.js';
+export * from './local.js';
 export * from './runtime.js';
 
 export * from './checkpoints.js';

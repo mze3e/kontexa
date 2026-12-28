@@ -1,8 +1,8 @@
 # Kontexa
 
-Kontexa is an open-source governed agent runtime built on Kognita. The JavaScript 0.1.0 core provides a bounded agent loop, sessions, Kognita gateway and tool decision clients, suspend and resume, EVOLVE labels, and an AG-UI event stream. The Python package remains an early scaffold.
+Kontexa is an open-source agent runtime. It runs alone, or governed by Kognita. The JavaScript 0.1.0 core provides a bounded agent loop, sessions, Kognita gateway and tool decision clients, suspend and resume, EVOLVE labels, and an AG-UI event stream. The Python package remains an early scaffold.
 
-Every model call goes through `kognita serve`, and each registered tool call requires a Kognita decision and evidence. Denial, escalation, missing evidence, errors, and unknown outcomes fail closed. Human approval suspends execution; resume requires an explicit approval verified by Kognita for the exact action. Kontexa does not evaluate policy, hold provider keys, or maintain a separate audit log. Kognita's evidence chain is the audit record. Channel adapters can consume the event stream and invoke the runtime without commercial dependencies.
+With Kognita connected, every model call goes through `kognita serve`, and each registered tool call requires a Kognita decision and evidence. Denial, escalation, missing evidence, errors, and unknown outcomes fail closed. Human approval suspends execution; resume requires an explicit approval verified by Kognita for the exact action. In this mode Kontexa does not evaluate policy, hold provider keys, or maintain a separate audit log. Kognita's evidence chain is the audit record. Channel adapters can consume the event stream and invoke the runtime without commercial dependencies.
 
 ```sh
 npm test
@@ -28,6 +28,31 @@ The reference helper is in `python/src/kontexa/approval_bridge.py` (also distrib
 
 The approval UI sets a `SameSite=Strict` CSRF cookie and supplies the matching `X-CSRF-Token`. Each decision POST must include the configured `Origin`, matching `Host`, JSON content type, cookie, and token. The server derives the approver identity from `authenticate`, never from the request body. Use HTTPS in production and store the encryption keys separately from checkpoint files; filesystem permissions alone do not encrypt the checkpoint store.
 
+## Running alone
+
+Without Kognita, Kontexa calls the model and the tools directly:
+
+```js
+import { GovernedRuntime, LocalModelClient, LocalToolDispatcher } from 'kontexa';
+
+const runtime = new GovernedRuntime({
+  manifest: { agentId: 'helper', useCase: 'research', authorityLevel: 'Act with approval', stepCap: 10 },
+  gateway: new LocalModelClient({ baseUrl: 'https://models.example/v1', apiKeyEnv: 'MODEL_KEY' }),
+  dispatcher: new LocalToolDispatcher({ alwaysDo: ['file_read'], askFirst: ['file_write'] }),
+});
+```
+
+- **Tools:** a tool in `alwaysDo` runs, a tool in `askFirst` waits for a person, and any other tool is refused. Skills, routines and delegation use the names `skill.activate`, `routine.trigger` and `agent.delegate`.
+- **Approvals:** an approval is for one exact action, runs a tool at most once and lasts 24 hours unless `expiresInMs` says otherwise. The approver must have a different name from the agent. Runs kept in a file need approvals kept in a file too: pass `approvals: new LocalApprovals({ store: new FileCheckpointStore(path) })`, with a file of its own that the agent's tools cannot write.
+- **Keys:** give the name of the environment variable, never the key. It is read for each call, sent only over HTTPS or to this machine, and removed from replies, also when it comes back escaped or encoded in base64 or hex. A tool that can run commands under the same account may be able to read it.
+- **Records:** events say `mode: 'local'` and name the rule that applied. They are a run log, not evidence. Approval records hold a placeholder that starts with `not-evidence:`.
+
+The model and tool connections must both go through Kognita, or neither. This is fixed when the runtime is created, and nothing falls back to a direct call when Kognita fails. An approval given in one mode is not accepted in the other.
+
+`node bin/kontexa.js doctor --model <url> --key-env <name>` checks a model endpoint. It refuses while `KOGNITA_GATEWAY_URL` is set.
+
+Kontexa does not check that its network lets it reach only Kognita. The deployment must do that.
+
 ## Tools and sandbox profiles
 
 `createEnvironmentProfile` configures a workspace root, read-only mode, file and output limits, execution timeout, command and environment variable allowlists, egress hosts and schemes, redirect limit, and whether private network addresses are permitted. Defaults deny writes and network access. `validateEgressUrl` checks each URL against the scheme, host and port rules and denies private address literals by default. Configure allowed hosts as hostnames with an optional port; host entries match exactly; explicit wildcard entries such as `*.example.com` allow subdomains.
@@ -38,7 +63,7 @@ These controls do not provide OS isolation: an allowed executable can access res
 
 ## Kognos connection
 
-`registerKognosTools(dispatcher, { proxyUrl, profile })` registers the Firm Brain tools `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. The proxy URL must be allowed by the environment profile. Calls require a workload credential and purpose, and pass through the dispatcher decision before the MCP proxy. Kognita 0.9.0 reports a proxy denial, escalation, or ungranted approval as HTTP 403 with `error.data.outcome`. Kontexa reads that field and any `governance` envelope, and the strictest outcome wins. It also stops on an exact `DENY`, `ESCALATE` or `HUMAN_APPROVAL` in two older locations: a `data` object beside `result`, and `data.outcome` or `error.data.outcome` in JSON text content. Ordinary business fields such as `status` are ignored. `KognosClient` provides governed calls and `proposeMemory` for proposal-only memory write-back. Tool results include citations returned by the service; an empty citation list means none were returned. Sessions opened by a direct `call` or `proposeMemory` stay cached but can be evicted; use `holdRun` to pin one and `releaseRun` to end it. Configure Kognita to enforce the caller's entitlements and purpose.
+`registerKognosTools(dispatcher, { proxyUrl, profile })` registers the Firm Brain tools `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. The proxy URL must be allowed by the environment profile. Calls require a workload credential and purpose, and pass through the dispatcher decision before the MCP proxy. Alone, pass `url` for the Kognos server and `tokenEnv` for its access token instead of `proxyUrl`. Start that server with `kognos serve`. The agent then has `remember`, which stores its own unverified note, in place of `propose`. Kognita 0.9.0 reports a proxy denial, escalation, or ungranted approval as HTTP 403 with `error.data.outcome`. Kontexa reads that field and any `governance` envelope, and the strictest outcome wins. It also stops on an exact `DENY`, `ESCALATE` or `HUMAN_APPROVAL` in two older locations: a `data` object beside `result`, and `data.outcome` or `error.data.outcome` in JSON text content. Ordinary business fields such as `status` are ignored. `KognosClient` provides governed calls and `proposeMemory` for proposal-only memory write-back. Tool results include citations returned by the service; an empty citation list means none were returned. Sessions opened by a direct `call` or `proposeMemory` stay cached but can be evicted; use `holdRun` to pin one and `releaseRun` to end it. Configure Kognita to enforce the caller's entitlements and purpose.
 
 ## Skills, routines and delegation
 

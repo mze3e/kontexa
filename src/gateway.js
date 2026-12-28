@@ -1,8 +1,12 @@
 import { validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
+import { statedOutcomes, strongestOutcome } from './evolve.js';
+// Where model calls go. mode is 'kognita' or 'local', and the runtime refuses to mix them.
+export class ModelClient { get mode() { throw new TypeError('A model connection must state its mode'); } }
 export class KognitaGatewayError extends Error { constructor(message, options) { super(message, options); this.name = 'KognitaGatewayError'; } }
-export class KognitaGatewayClient {
+export class KognitaGatewayClient extends ModelClient {
+  get mode() { return 'kognita'; }
   constructor(config = {}) {
-    rejectCredentials(config);
+    super(); rejectCredentials(config);
     try { this.url = validateUrl(config.gatewayUrl); } catch (cause) { throw new KognitaGatewayError('Invalid Kognita gateway configuration', { cause }); }
     this.timeoutMs = config.timeoutMs ?? 10000;
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new KognitaGatewayError('Invalid timeout');
@@ -14,6 +18,8 @@ export class KognitaGatewayClient {
       if (!response.ok) throw new Error(`Gateway returned HTTP ${response.status}`);
       const data = await response.json();
       references(data);
+      const outcomes = statedOutcomes(data);
+      if (outcomes.length && strongestOutcome(outcomes) !== 'ALLOW') throw new Error('Kognita did not allow the model call');
       if (!Array.isArray(data.choices) || !data.choices[0]?.message) throw new Error('Invalid completion');
       return data;
     } catch (cause) { throw new KognitaGatewayError('Kognita gateway request failed', { cause }); }

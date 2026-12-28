@@ -1,13 +1,13 @@
 import { GovernedRuntime } from './runtime.js';
-import { GovernedToolDispatcher, argumentsHash } from './dispatcher.js';
+import { ToolDispatcher, argumentsHash } from './dispatcher.js';
 import { randomUUID } from 'node:crypto';
 import { relative, isAbsolute } from 'node:path';
 import { createEnvironmentProfile } from './sandbox.js';
-import { decide, freeze, required, scrub, subset, token } from './step5-common.js';
+import { checkApprovals, checkStores, keepApprovals, decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
 import { approvalCloser, withSpentSteps } from './checkpoints.js';
 import { outcomeToBoundary } from './evolve.js';
 export class DelegationRunner {
-  constructor({ dispatcher, runtime, checkpointStore, approvalAdapter, maxDelegationDepth = 2, hardStepCeiling = 100 }) { if (!(dispatcher instanceof GovernedToolDispatcher) || !(runtime instanceof GovernedRuntime) || !Number.isSafeInteger(maxDelegationDepth) || maxDelegationDepth < 1 || !Number.isSafeInteger(hardStepCeiling) || hardStepCeiling < 1) throw new TypeError('Invalid delegation configuration'); Object.assign(this, { dispatcher, runtime, checkpointStore: checkpointStore ?? runtime.checkpointStore, approvalAdapter: approvalAdapter ?? runtime.approvalAdapter, maxDelegationDepth, hardStepCeiling, runtimes: [runtime] }); runtime.settledReservations ??= new Map(); runtime.resumingChildren ??= new Map(); }
+  constructor({ dispatcher, runtime, checkpointStore, approvalAdapter, maxDelegationDepth = 2, hardStepCeiling = 100 }) { if (!(dispatcher instanceof ToolDispatcher) || !(runtime instanceof GovernedRuntime) || !Number.isSafeInteger(maxDelegationDepth) || maxDelegationDepth < 1 || !Number.isSafeInteger(hardStepCeiling) || hardStepCeiling < 1) throw new TypeError('Invalid delegation configuration'); sameMode(runtime, dispatcher); Object.assign(this, { dispatcher, runtime, checkpointStore: checkpointStore ?? runtime.checkpointStore, approvalAdapter: checkApprovals(runtime.mode, runtime.dispatcher.approvals, approvalAdapter ?? runtime.approvalAdapter), maxDelegationDepth, hardStepCeiling, runtimes: [runtime] }); checkStores(runtime.mode, this.checkpointStore, this.approvalAdapter); keepApprovals(this, runtime.mode); runtime.settledReservations ??= new Map(); runtime.resumingChildren ??= new Map(); }
   getActiveRunHandle(runId) { for (const runtime of this.runtimes) { const handle = runtime.getActiveRunHandle(runId); if (handle) return handle; } }
   ownerRuntime(handle) { return this.runtimes.find(runtime => runtime.getActiveRunHandle(handle.runId) === handle); }
   async delegate({ parentHandle, parent: suppliedParent, child, workloadToken, tokenExpiresAt, childWorkloadToken, childTokenExpiresAt }) {
@@ -15,6 +15,7 @@ export class DelegationRunner {
     if (!handle || !this.ownerRuntime(handle)) throw new Error('Active parent handle required');
     const parentCredential = handle.workloadToken; const snapshot = Object.fromEntries(Object.entries(handle).filter(([, value]) => typeof value !== 'function'));
     const parent = freeze(structuredClone(snapshot)); child = freeze(structuredClone(child));
+    if (this.runtime.mode === 'local') { workloadToken ??= parentCredential; childWorkloadToken = localToken('local', childWorkloadToken); }
     if (workloadToken !== parentCredential) throw new Error('Parent workload token mismatch');
     for (const key of ['runId','sessionId','agentId','purpose','subject','profileHash','decisionId','evidenceId']) required(parent?.[key], `parent ${key}`);
     required(child?.agentId, 'child agentId');
@@ -66,6 +67,7 @@ export class DelegationRunner {
   }
   async resumeDelegation({ checkpointId, workloadToken, childWorkloadToken, tokenExpiresAt, childTokenExpiresAt, approvalId, approval }) {
     if (!this.checkpointStore) throw new Error('Checkpoint store required');
+    workloadToken = localToken(this.runtime.mode, workloadToken); childWorkloadToken = localToken(this.runtime.mode, childWorkloadToken);
     const record = await this.checkpointStore.get(checkpointId);
     if (!record || record.kind !== 'delegation' || !['pending', 'approved'].includes(record.status)) throw new Error('Checkpoint is not pending');
     if (record.expiresAt && (!Number.isFinite(Date.parse(record.expiresAt)) || Date.parse(record.expiresAt) <= Date.now())) { this.releaseReservation(withSpentSteps(record, await this.checkpointStore.markClosed(checkpointId, 'expired', {}))); throw new Error('Checkpoint expired'); }
@@ -108,7 +110,7 @@ export class DelegationRunner {
   async #neverSaved(checkpointId) { try { return !(await this.checkpointStore.get(checkpointId)); } catch { return false; } }
   restrictedDispatcher(child) {
     const source = this.runtime;
-    const restricted = new GovernedToolDispatcher({ proxyUrl: source.dispatcher.url, timeoutMs: source.dispatcher.timeoutMs });
+    const restricted = source.dispatcher.fork();
     for (const name of child.allowedTools) {
       const original = source.dispatcher.handlers.get(name);
       let entry = original;
@@ -131,6 +133,7 @@ export class DelegationRunner {
   }
   async resumeChild({ checkpointId, childWorkloadToken, childTokenExpiresAt, approvalId, approval }) {
     if (!this.checkpointStore) throw new Error('Checkpoint store required');
+    childWorkloadToken = localToken(this.runtime.mode, childWorkloadToken);
     token({ workloadToken: childWorkloadToken, tokenExpiresAt: childTokenExpiresAt });
     const record = await this.checkpointStore.get(checkpointId);
     // Hold the child's run ID before the next await. A second live handle for the same run would carry its saved

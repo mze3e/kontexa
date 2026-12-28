@@ -2,7 +2,7 @@
 
 Dec 21, 2026 · @Ahmed Muzammil
 
-Kontexa is an open-source, governed agent runtime: it runs real agents across channels and acts, while Kognita decides, cites and evidences every model call and tool call it makes.
+Kontexa is an open-source agent runtime: it runs real agents across channels and acts. It runs alone, or with Kognita, which then decides, cites and evidences every model call and tool call it makes.
 
 ## The stack
 
@@ -15,13 +15,21 @@ Four open-source parts, each with one job, so a commercial product can sit on to
 | Kognos | Serves governed context: the Company Brain data plane, inside the Kognita family | Search, ontology extraction, context packs, derived indexes |
 | Kognibase | Holds the Markdown files: the canonical Git-versioned vault inside Kognos | Source notes, entity notes, typed links, front matter |
 
-The rule that holds it together: **Kontexa never reads Kognibase directly. It calls Kognos through Kognita.**
+The rule that holds it together: **Kontexa never reads Kognibase directly. With Kognita connected, it calls everything through Kognita, Kognos included.**
+
+| Setup | Models and tools | Kognos |
+| --- | --- | --- |
+| Any agent with Kognos, no Kognita | The agent's own choice | Direct, over MCP |
+| Kontexa alone | Direct | Direct, or not used |
+| Kontexa with Kognita | Only through Kognita | Only through Kognita |
+
+The setup is fixed when the runtime is created, and there is no fallback from Kognita to a direct call. [The contract with Kognita](KOGNITA-CONTRACT.md) has the details. Unless it says otherwise, the rest of this plan describes Kontexa with Kognita.
 
 Kognita is not a bundle of prompt frameworks. PINPOINT and BLUEPRINT are separate design frameworks; Kognita is the runtime that authorises before retrieval, fails closed, and records why.
 
 ## Architecture
 
-Channels feed one runtime; the runtime reaches models, tools and Kognos only through Kognita.
+With Kognita, channels feed one runtime; the runtime reaches models, tools and Kognos only through Kognita.
 
 *Diagram: Every model and tool call leaves Kontexa through Kognita (Kontexa runtime architecture · channels, runtime, Kognita, targets)*
 
@@ -43,7 +51,7 @@ Model endpoints · OpenAI-compatible, on-prem\
 Tools and MCP servers · business systems\
 Kognos · governed context, Kognibase
 
-There is no arrow from the runtime straight to a model, a tool or Kognibase: Kontexa holds no keys or credentials that would make one possible.
+In this setup there is no arrow from the runtime straight to a model, a tool or Kognibase: Kontexa holds no keys or credentials that would make one possible.
 
 ## Runtime capabilities
 
@@ -65,7 +73,7 @@ Kontexa is a full agent harness in the class of Hermes or OpenClaw, built so tha
 
 ## Governance by architecture
 
-Kontexa has no path to a model, a tool or data that does not pass through Kognita, so a control never depends on an agent choosing to follow it.
+With Kognita connected, Kontexa has no path to a model, a tool or data that does not pass through Kognita, so a control never depends on an agent choosing to follow it.
 
 - **Every model call** goes through Kognita’s AI gateway (`kognita serve`). Kontexa holds no provider keys and imports no provider SDK.
 - **Every tool and MCP call** goes through Kognita’s MCP proxy or `decide()`. Native tools are registered Kognita tools, run only via `run_governed()`.
@@ -142,7 +150,7 @@ Kontexa, Kognita, Kognos and Kognibase stay MIT open source with clean interface
 
 ## Roadmap
 
-Governance wiring comes first, so nothing is ever built on a path that bypasses Kognita.
+Governance wiring comes first. Running alone is a separate setup, never a way around a connected Kognita.
 
 1. **Governed core:** agent loop with step caps, sessions, agent identity, all model calls via `kognita serve`, all tools via the MCP proxy and `run_governed()`.
 2. **Approvals:** checkpoint, suspend and resume on `HUMAN_APPROVAL`, approval inbox in the web app, EVOLVE wording in the UI.
@@ -157,9 +165,10 @@ Governance wiring comes first, so nothing is ever built on a path that bypasses 
 | --- | --- |
 | Product shape | Open-source governed agent runtime, not an embedded page chat |
 | Name | Kontexa |
-| Governance | Every model call via Kognita’s AI gateway; every tool and MCP call via Kognita |
+| Running alone | Allowed: a fixed tool list, the step cap and human approval. Its run log is not evidence. |
+| Governance | With Kognita connected, every model call via Kognita’s AI gateway; every tool and MCP call via Kognita |
 | Models | Any OpenAI-compatible endpoint, including on-premises models, behind `kognita serve` |
-| Audit | Kognita’s evidence chain only; no separate Kontexa log |
+| Audit | Kognita’s evidence chain only. Alone, there is a run log and no audit record. |
 | Page context | Entitled reads checked at Gate 1; no session or keystroke recording |
 | UI protocol | AG-UI |
 | In-page | `page-agent` as one optional channel |

@@ -8,6 +8,7 @@ export declare const BOUNDARY_TIERS: Readonly<Record<Outcome, Boundary>>;
 export declare const AUTHORITY_LEVELS: Readonly<Record<Authority, Autonomy>>;
 export declare function normalizeOutcome(value: string): Outcome;
 export declare function strongestOutcome(values: string[]): Outcome;
+export declare function statedOutcomes(data: unknown): unknown[];
 export declare function outcomeToBoundary(value: string): Boundary;
 export declare function boundaryToOutcome(value: Boundary): Outcome;
 export declare function authorityToAutonomy(value: Authority): Autonomy;
