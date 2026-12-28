@@ -1,3 +1,4 @@
+import { mountedCall } from './kognos.js';
 import { createHash } from 'node:crypto';
 import { validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
 import { statedOutcomes, strongestOutcome, outcomeToBoundary } from './evolve.js';
@@ -33,6 +34,19 @@ export class ToolDispatcher {
     let hash;
     try { args = structuredClone(args); hash = argumentsHash(args); freeze(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { validationFailed: true }); }
     const profileHash = this.handlers.get(toolName)?.profileHash;
+    const invoke = mountedCall(this.handlers.get(toolName)?.handler, toolName);
+    if (invoke) {
+      if (this.mode !== 'kognita' || approval) throw new GovernedToolError('Invalid mounted call');
+      if (beforeHandler) await beforeHandler();
+      const result = await invoke(args, context);
+      const governance = result?.result?._meta?.governance;
+      const refs = references(governance);
+      const outcome = strongestOutcome([governance.outcome, ...statedOutcomes(governance)]);
+      if (outcome !== 'ALLOW') throw new GovernedToolError('Proxy did not release the tool');
+      const decision = { ...refs, outcome, evolveBoundary: outcomeToBoundary(outcome) };
+      if (onDecision) onDecision(decision);
+      return { status: 'executed', result, ...decision };
+    }
     let data, refs, outcome;
     try {
       data = await this.decision({ toolName, args, hash, context, profileHash, approval }); refs = references(data);

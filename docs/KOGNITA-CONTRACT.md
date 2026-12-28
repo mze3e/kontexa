@@ -136,3 +136,13 @@ The other review findings are Kontexa-only fixes: a blocking outcome inside `gov
 2. **How does an approver prove who they are?** I recommend they sign with their own key, as you chose for policy changes, so there is one mechanism. A company sign-in token is the alternative and is easier for people to use.
 3. **Where does the Kognita work go?** It is not on the 1.0 RC1 list. I recommend keeping it out of RC1 so the regulatory work is not delayed.
 4. **Alone, may Kontexa hold a model provider key?** Today it refuses any credential. I recommend allowing one only in this mode, read from the environment and never written to a checkpoint or log.
+
+### Step 4A implementation note
+
+With a connected Kognos mount, pass the live delegation ID as
+`delegationId` to `registerKognosTools` or `KognosClient`. Use the same
+proxy origin and a Kognita-issued run ID. The mounted client sends one
+MCP request with the workload credential. Only a release with decision
+and evidence IDs and citations can return a result. This is opt-in so
+existing deployments retain their current contract while they migrate.
+The mounted path currently exposes whoami, get_context_pack and get_passage.

@@ -9,7 +9,7 @@ export declare const FIRM_BRAIN_TOOLS: readonly ['whoami', 'get_truth_map', 'get
 export declare const DIRECT_BRAIN_TOOLS: readonly ['whoami', 'get_truth_map', 'get_context_pack', 'get_playbook', 'resolve_source', 'get_passage', 'list_signals_since', 'health', 'remember'];
 export type FirmBrainTool = typeof FIRM_BRAIN_TOOLS[number] | typeof DIRECT_BRAIN_TOOLS[number];
 export interface KognosContext extends RunContext { agentId: string; runId: string; workloadToken?: string; purpose: string }
-export type KognosOptions = { profile: EnvironmentProfileOptions; fetch?: typeof globalThis.fetch } & ({ proxyUrl: string; trustedProxyOrigins?: string[]; url?: never; tokenEnv?: never } | { url: string; tokenEnv?: string; env?: Record<string, string | undefined>; proxyUrl?: never; trustedProxyOrigins?: never })
+export type KognosOptions = { profile: EnvironmentProfileOptions; fetch?: typeof globalThis.fetch } & ({ proxyUrl: string; delegationId?: string; trustedProxyOrigins?: string[]; url?: never; tokenEnv?: never } | { url: string; tokenEnv?: string; env?: Record<string, string | undefined>; proxyUrl?: never; trustedProxyOrigins?: never })
 export declare class KognosClient {
   constructor(options: KognosOptions & { dispatcher: ToolDispatcher });
   call(toolName: FirmBrainTool, args: Record<string, unknown>, context: KognosContext, approval?: ApprovalDecision): Promise<ToolResult>;

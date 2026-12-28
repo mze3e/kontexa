@@ -213,3 +213,29 @@ test('proposal previews report original bytes, truncation and scrub strings in c
     const id = (await runtime.run({ model: 'm', messages: [], ...context })).checkpoint.checkpointId; const card = (await store.get(id)).redactedArguments; assert.equal(card.payloadBytes, Buffer.byteLength(JSON.stringify(payload))); assert.equal(card.truncated, length > 8192); if (length < 8192) assert.ok(card.payloadPreview.length > 200); assert.doesNotMatch(JSON.stringify(card), /hidden-value|workload-secret-123/); assert.doesNotMatch(JSON.stringify(f.events.find(e => e.type === 'TOOL_CALL_ARGS')), /hidden-value|workload-secret-123/);
   }
 });
+
+test('mounted reads require proxy release and never trust a remote binding flag', async () => {
+  const url = 'http://127.0.0.1:9021';
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
+  dispatcher.decision = async () => { throw new Error('legacy path'); };
+  const replies = [undefined, { ...refs, outcome: 'DENY' }, { ...refs, outcome: 'ALLOW' }];
+  const client = new KognosClient({ dispatcher, proxyUrl: url + '/mcp', delegationId: 'grant',
+    profile: { workspaceRoot: process.cwd(), allowedHosts: ['127.0.0.1:9021'], allowedSchemes: ['http:'], allowPrivateNetwork: true },
+    fetch: async (target, { body, headers }) => {
+      assert.equal(target, url + '/mcp');
+      assert.equal(headers.agent_credential, context.workloadToken);
+      assert.equal(headers.delegation_id, 'grant');
+      assert.equal(headers.run_id, context.runId);
+      assert.equal(headers.Authorization, undefined);
+      assert.ok(!body.includes(context.workloadToken));
+      return Response.json({ jsonrpc: '2.0', id: JSON.parse(body).id, result: { _meta: { governance: replies.shift() } } });
+    } });
+  client.register();
+  await assert.rejects(client.call('whoami', {}, context));
+  await assert.rejects(client.call('whoami', {}, context));
+  assert.equal((await client.call('whoami', {}, context)).status, 'executed');
+  let ran = false;
+  dispatcher.register('other', () => { ran = true; }, undefined, undefined, undefined, { bindingType: 'remote' });
+  await assert.rejects(dispatcher.dispatch({ toolName: 'other', args: {}, context }));
+  assert.equal(ran, false);
+});
