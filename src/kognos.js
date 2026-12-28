@@ -18,6 +18,7 @@ const schemas = {
   list_signals_since: [{ cursor: { type: ['string', 'null'] }, limit: { type: 'integer' } }, []],
   propose: [{ kind: { type: 'string', enum: ['working', 'relationship', 'institutional', 'verified_fact'] }, payload: { type: 'object' } }, ['kind', 'payload']]
 };
+schemas.apply_proposal = [{ ...schemas.propose[0], proposal_id: { type: 'string' } }, ['kind', 'payload', 'proposal_id']];
 function validateProposal(args, limit) {
   if (!args || Object.keys(args).some(key => !['kind', 'payload'].includes(key)) || !['working', 'relationship', 'institutional', 'verified_fact'].includes(args?.kind) || !args.payload || Object.getPrototypeOf(args.payload) !== Object.prototype) throw new TypeError('Invalid memory proposal');
   const visit = value => { if (value && typeof value === 'object') { if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype) throw new TypeError('Invalid memory proposal'); for (const [key, item] of Object.entries(value)) { if (/^(?:direct.?write|bypass|write.?through|commit|sync|delete)$/i.test(key)) throw new TypeError('Invalid memory proposal'); visit(item); } } else if (!['string', 'number', 'boolean'].includes(typeof value) && value !== null) throw new TypeError('Invalid memory proposal'); else if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('Invalid memory proposal'); };
@@ -33,7 +34,7 @@ function validateArgs(name, args, context, limit) {
     if (!valid || (spec.enum && !spec.enum.includes(value)) || (typeof value === 'string' && !value.trim()) || (key === 'query_vector' && value !== null && !value.every(n => typeof n === 'number' && Number.isFinite(n))) || (['limit', 'rrf_k'].includes(key) && (!Number.isSafeInteger(value) || value <= 0 || value > 10000)) || (['text_weight', 'vector_weight'].includes(key) && (value < 0 || value > 1))) throw new TypeError('Invalid tool arguments');
   }
   if (name === 'get_context_pack' && args.purpose !== undefined && args.purpose !== context.purpose) throw new TypeError('Purpose mismatch');
-  if (name === 'propose') validateProposal(args, limit);
+  if (name === 'propose' || name === 'apply_proposal') validateProposal({kind: args.kind, payload: args.payload}, limit);
 }
 function citations(result) {
   const values = [result?.structuredContent, result];
@@ -128,6 +129,7 @@ function governanceOutcome(value, status) {
     const decisionId = knownId(selected.source?.decisionId) ?? knownId(selected.source?.decision_id) ?? proxyReference(value, 'decisionId', 'decision_id');
     const evidenceId = knownId(selected.source?.evidenceId) ?? knownId(selected.source?.evidence_id) ?? proxyReference(value, 'evidenceId', 'evidence_id');
     const expiresAt = selected.source?.expiresAt ?? value?.error?.data?.expiresAt ?? value?.governance?.expiresAt ?? nested?.expiresAt;
+    if (Array.isArray(selected.source?.citations)) error.citations = selected.source.citations;
     if (approvalId) error.approvalId = approvalId;
     if (decisionId) error.decisionId = decisionId;
     if (evidenceId) error.evidenceId = evidenceId;
@@ -153,7 +155,7 @@ export class KognosClient {
     if (delegationId !== undefined) {
       if (this.direct || typeof delegationId !== 'string' || !delegationId.trim() || trustedProxyOrigins.length) throw new TypeError('Invalid Kognita delegation');
       this.#delegationId = delegationId;
-      this.tools = Object.freeze(['whoami', 'get_context_pack', 'get_passage']);
+      this.tools = Object.freeze(['whoami', 'get_context_pack', 'get_passage', 'propose', 'apply_proposal']);
     }
     this.dispatcher = dispatcher; this.profile = createEnvironmentProfile(profile); const url = validateEgressUrl(this.direct ? directUrl : proxyUrl, this.profile); this.#env = env; this.tokenEnv = keyName(tokenEnv, url.href); if (url.search || url.hash || !this.direct && ![new URL(dispatcher.url).origin, ...trustedProxyOrigins.map(origin => new URL(origin).origin)].includes(url.origin)) throw new Error('Untrusted proxy URL'); this.proxyUrl = url.href; this.profileHash = createHash('sha256').update(JSON.stringify([this.profile.profileHash, url.origin + url.pathname, ...(delegationId ? [delegationId] : [])])).digest('hex'); this.fetch = fetcher; this.sessions = new Map(); this.activeSessions = new Set();
   }

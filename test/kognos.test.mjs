@@ -55,7 +55,7 @@ async function fixture(t, options = {}) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
-  const config = { proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: 70, maxOutputBytes: 1024, maxFileBytes: options.maxFileBytes ?? 256 } };
+  const config = { ...(options.delegationId ? { delegationId: options.delegationId } : {}), proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: 70, maxOutputBytes: 1024, maxFileBytes: options.maxFileBytes ?? 256 } };
   const definitions = registerKognosTools(dispatcher, config);
   const client = new KognosClient({ dispatcher, ...config });
   return { url, dispatcher, config, definitions, client, requests, events };
@@ -238,4 +238,42 @@ test('mounted reads require proxy release and never trust a remote binding flag'
   dispatcher.register('other', () => { ran = true; }, undefined, undefined, undefined, { bindingType: 'remote' });
   await assert.rejects(dispatcher.dispatch({ toolName: 'other', args: {}, context }));
   assert.equal(ran, false);
+});
+
+test('mounted holds suspend, retries carry the checkpoint and refusals stay classified', async t => {
+  const outcomes = ['HUMAN_APPROVAL', 'ALLOW', 'DENY', 'ESCALATE'];
+  const f = await fixture(t, { delegationId: 'grant', mcp(req, res, body) {
+    const outcome = outcomes.shift();
+    const governance = { ...refs, outcome, approvalId: 'ticket', expiresAt: '2099-01-01T00:00:00Z' };
+    const reply = outcome === 'ALLOW' ? { result: { _meta: { governance } } }
+      : { error: { code: -32003, message: outcome, data: governance } };
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, ...reply }));
+  } });
+  const held = await f.client.call('whoami', {}, context);
+  assert.equal(held.status, 'suspended');
+  assert.equal(held.checkpoint.approvalId, 'ticket');
+  assert.equal(held.checkpoint.expiresAt, '2099-01-01T00:00:00Z');
+  assert.equal((await f.client.call('whoami', {}, context, { ...held.checkpoint, idempotencyKey: 'once' })).status, 'executed');
+  const meta = f.requests[1].body.params._meta;
+  assert.equal(meta.argumentsHash, held.checkpoint.argumentsHash);
+  assert.equal(meta.approvalId, 'ticket');
+  assert.equal(meta.idempotencyKey, 'once');
+  for (const [outcome, evolveBoundary] of [['DENY', 'Never do'], ['ESCALATE', 'Escalate']]) {
+    await assert.rejects(f.client.call('whoami', {}, context), { outcome, evolveBoundary, ...refs });
+  }
+  assert.ok(f.requests.every(req => req.path === '/mcp'));
+});
+
+test('a mounted timeout becomes a failed tool result in the runtime', async t => {
+  const { GovernedRuntime, KognitaGatewayClient } = await import('../src/index.js');
+  const f = await fixture(t, { delegationId: 'grant', mcp() {} });
+  const runtime = new GovernedRuntime({
+    manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher
+  });
+  const outcome = await runtime.run({ model: 'm', messages: [], tools: f.definitions, ...context });
+  assert.equal(outcome.status, 'finished');
+  const last = f.requests.at(-1).body.messages.at(-1);
+  assert.equal(last.role, 'tool');
+  assert.match(last.content, /Kognos MCP request failed/);
 });

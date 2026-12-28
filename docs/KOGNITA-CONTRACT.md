@@ -146,3 +146,10 @@ MCP request with the workload credential. Only a release with decision
 and evidence IDs and citations can return a result. This is opt-in so
 existing deployments retain their current contract while they migrate.
 The mounted path currently exposes whoami, get_context_pack and get_passage.
+
+For a write-enabled mount the client also offers `propose` and
+`apply_proposal`. The first records a signed relationship proposal.
+The second takes the same arguments plus `proposal_id`. It writes the
+note only after separate Kognita approval. A hold stops the call. Retry
+the same request after approval in Kognita. See Kognita's docs/kognos.md
+for the verifier signature and deployment requirements.

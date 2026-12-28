@@ -36,14 +36,42 @@ export class ToolDispatcher {
     const profileHash = this.handlers.get(toolName)?.profileHash;
     const invoke = mountedCall(this.handlers.get(toolName)?.handler, toolName);
     if (invoke) {
-      if (this.mode !== 'kognita' || approval) throw new GovernedToolError('Invalid mounted call');
-      if (beforeHandler) await beforeHandler();
-      const result = await invoke(args, context);
+      if (this.mode !== 'kognita') throw new GovernedToolError('Invalid mounted call');
+      // Claim mutating work before sending it. Reads can wait for release.
+      const mutating = toolName === 'propose' || toolName === 'apply_proposal';
+      if (beforeHandler && mutating) await beforeHandler();
+      const metadata = freeze({ argumentsHash: hash, ...(approval ? {
+        approvalId: normalizeApprovalId(approval.approvalId), idempotencyKey: approval.idempotencyKey,
+        decisionId: approval.decisionId, evidenceId: approval.evidenceId
+      } : {}) });
+      let result;
+      try {
+        result = await invoke(args, freeze({ ...context, governance: metadata }));
+      } catch (error) {
+        if (!error.governanceOutcome) throw new GovernedToolError('Kognos MCP request failed', { handlerFailed: true });
+        const outcome = error.governanceOutcome;
+        const decision = { outcome, evolveBoundary: outcomeToBoundary(outcome),
+          decisionId: error.decisionId, evidenceId: error.evidenceId, citations: error.citations };
+        if (outcome !== 'HUMAN_APPROVAL') {
+          if (onDecision && decision.decisionId && decision.evidenceId) onDecision(decision);
+          throw new GovernedToolError(error.message, decision);
+        }
+        references(decision);
+        if (!error.approvalId) throw new GovernedToolError('Missing proxy approval ID', decision);
+        if (onDecision) onDecision(decision);
+        return { status: 'suspended', ...decision, checkpoint: {
+          decisionId: decision.decisionId, evidenceId: decision.evidenceId,
+          agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash,
+          profileHash, approvalId: error.approvalId, expiresAt: error.expiresAt,
+          requestedAt: new Date().toISOString()
+        } };
+      }
       const governance = result?.result?._meta?.governance;
       const refs = references(governance);
       const outcome = strongestOutcome([governance.outcome, ...statedOutcomes(governance)]);
-      if (outcome !== 'ALLOW') throw new GovernedToolError('Proxy did not release the tool');
       const decision = { ...refs, outcome, evolveBoundary: outcomeToBoundary(outcome) };
+      if (outcome !== 'ALLOW') throw new GovernedToolError('Proxy did not release the tool', decision);
+      if (beforeHandler && !mutating) await beforeHandler();
       if (onDecision) onDecision(decision);
       return { status: 'executed', result, ...decision };
     }
