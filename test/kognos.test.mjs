@@ -277,3 +277,35 @@ test('a mounted timeout becomes a failed tool result in the runtime', async t =>
   assert.equal(last.role, 'tool');
   assert.match(last.content, /Kognos MCP request failed/);
 });
+
+test('mounted timeout claims the continuation and stops ambiguous writes', async t => {
+  const f = await fixture(t, { delegationId: 'grant', mcp() {} });
+  let claims = 0;
+  const beforeHandler = async () => { claims++; };
+  await assert.rejects(f.dispatcher.dispatch({ toolName: 'whoami', args: {}, context, beforeHandler }),
+    { handlerFailed: true });
+  assert.equal(claims, 1);
+  await assert.rejects(f.dispatcher.dispatch({ toolName: 'propose', args: { kind: 'working', payload: {} },
+    context, beforeHandler }), error => !error.handlerFailed && /outcome unknown/.test(error.message));
+  assert.equal(claims, 2);
+});
+
+test('application preview keeps the proposal ID and bounds the payload', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+  const f = await fixture(t, { delegationId: 'grant', tool: 'apply_proposal', maxFileBytes: 20000,
+    args: { proposal_id: 'p1', kind: 'relationship', payload: { text: 'x'.repeat(9000) } },
+    mcp(req, res, body) {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'hold',
+        data: { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'ticket', expiresAt: '2099-01-01T00:00:00Z' } } }));
+    } });
+  const store = new InMemoryCheckpointStore();
+  const runtime = new GovernedRuntime({
+    manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store
+  });
+  const result = await runtime.run({ model: 'm', messages: [], ...context });
+  const card = (await store.get(result.checkpoint.checkpointId)).redactedArguments;
+  assert.equal(card.proposal_id, 'p1');
+  assert.equal(card.payloadPreview.length, 8192);
+  assert.equal(card.truncated, true);
+});

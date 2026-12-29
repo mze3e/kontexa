@@ -48,7 +48,13 @@ export class ToolDispatcher {
       try {
         result = await invoke(args, freeze({ ...context, governance: metadata }));
       } catch (error) {
-        if (!error.governanceOutcome) throw new GovernedToolError('Kognos MCP request failed', { handlerFailed: true });
+        if (!error.governanceOutcome) {
+          // An ambiguous write must stop the continuation until reconciled.
+          if (mutating) throw new GovernedToolError('Kognos write outcome unknown. Reconcile before retrying.');
+          // Recoverable failures allow subsequent tools to run. Claim first.
+          if (beforeHandler) await beforeHandler();
+          throw new GovernedToolError('Kognos MCP request failed', { handlerFailed: true });
+        }
         const outcome = error.governanceOutcome;
         const decision = { outcome, evolveBoundary: outcomeToBoundary(outcome),
           decisionId: error.decisionId, evidenceId: error.evidenceId, citations: error.citations };
