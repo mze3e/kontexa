@@ -221,7 +221,7 @@ export class GovernedRuntime {
     const handOver = async successor => { await claim(); await close(successor); };
     this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, handOver);
     try {
-      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, releaseHold, workloadToken: options.workloadToken, beforeHandler: async () => { await claim(); started = true; }, afterHandler: async () => { if (started) await close(); }, retryable: async () => !started && ['pending', 'approved', ...(claimed ? ['resuming'] : [])].includes((await this.checkpointStore.get(checkpointId))?.status) });
+      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, releaseHold, workloadToken: options.workloadToken, beforeHandler: async () => { await claim(); started = true; }, confirmedHold: () => { started = false; }, afterHandler: async () => { if (started) await close(); }, retryable: async () => !started && ['pending', 'approved', ...(claimed ? ['resuming'] : [])].includes((await this.checkpointStore.get(checkpointId))?.status) });
       if (started) await close();
       return result;
     } catch (error) {
@@ -259,6 +259,9 @@ export class GovernedRuntime {
       // This attempt can still fail and be retried from the saved state, so its handle is usable only once it has claimed the approval.
       const claim = options.beforeHandler && (async () => { await options.beforeHandler(); const applySettled = unclaimedHandles.get(handle); unclaimedHandles.delete(handle); applySettled?.(); });
       const result = await this.tool(state, toolCall, approval, claim, options.afterHandler);
+      // Only a confirmed hold on the original call proves that the preclaimed
+      // write did not run. Keep the claim until the atomic handoff succeeds.
+      if (result.status === 'suspended') options.confirmedHold?.();
       if (result.status === 'suspended') { const suspended = await this.suspend(state, toolCall, remainingCalls, result); this.suspendedRuns ??= new Set(); this.suspendedRuns.add(state.context.runId); return suspended; }
       for (let i = 0; i < remainingCalls.length; i++) {
         const next = await this.tool(state, remainingCalls[i]);

@@ -345,3 +345,33 @@ test('custom application handlers can hold without a payload', async t => {
   const { checkpoint } = await runtime.run({ model: 'm', messages: [], ...context });
   assert.deepEqual((await store.get(checkpoint.checkpointId)).redactedArguments, { ref: 'custom' });
 });
+
+test('a confirmed write hold survives a failed successor save', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+  let calls = 0;
+  const f = await fixture(t, { delegationId: 'grant', tool: 'propose', args: { kind: 'relationship', payload: {} },
+    mcp(req, res, body) {
+      const data = { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: ++calls === 1 ? 'approval' : 'next',
+        expiresAt: '2099-01-01T00:00:00Z' };
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'hold', data } }));
+    } });
+  class Store extends InMemoryCheckpointStore {
+    async save(record) {
+      if (calls === 2) throw new Error('storage failed');
+      return super.save(record);
+    }
+  }
+  const store = new Store();
+  const runtime = new GovernedRuntime({
+    manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store
+  });
+  const { checkpoint } = await runtime.run({ model: 'm', messages: [], ...context });
+  const resume = () => runtime.resumeFromCheckpoint(checkpoint.checkpointId, 'proof', { workloadToken: context.workloadToken });
+  await assert.rejects(resume(), /storage failed/);
+  const original = await store.get(checkpoint.checkpointId);
+  assert.ok(original.resumePayload);
+  assert.ok(['pending', 'approved'].includes(original.status));
+  assert.equal((await resume()).status, 'suspended');
+  assert.equal((await store.get(checkpoint.checkpointId)).status, 'resumed');
+});
