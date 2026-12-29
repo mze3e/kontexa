@@ -153,3 +153,19 @@ The second takes the same arguments plus `proposal_id`. It writes the
 note only after separate Kognita approval. A hold stops the call. Retry
 the same request after approval in Kognita. See Kognita's docs/kognos.md
 for the verifier signature and deployment requirements.
+
+Mount registration defaults to reads. Set `allowWrites: true` only in
+trusted deployment configuration for a matching write grant. The proxy
+still verifies delegation and authorizes each action. Changing this setting
+changes the checkpoint profile.
+
+For a mounted tool, resumeFromCheckpoint validates the checkpoint and
+resubmits the exact call through MCP with fresh workload credentials.
+The retry value does not grant approval. Only Kognita can release the
+tool after checking the server-side decision. A new hold transfers the
+continuation to a successor checkpoint. Reconcile an unknown write with
+the operator before retrying.
+
+This path does not implement the model gateway contract above. A connected
+model still requires compatible identity headers and governance references
+on every model response. The integration fixture scripts the model only.

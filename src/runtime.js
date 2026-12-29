@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, ToolDispatcher } from './dispatcher.js';
+import { mountedCall } from './kognos.js';
 import { ModelClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
@@ -209,16 +210,35 @@ export class GovernedRuntime {
   async #resumeApproved(record, approvalTokenOrVerification, options, releaseHold) {
     const checkpointId = record.checkpointId; const runId = record.resumePayload.state.context.runId;
     const context = { ...record.resumePayload.state.context, ...(options.workloadToken ? { workloadToken: options.workloadToken } : {}) };
-    const verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval: approvalTokenOrVerification, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: argumentsHash(record.toolArgs) }, context);
-    if (verified.decisionId !== record.decisionId || verified.evidenceId !== record.evidenceId || String(verified.approvalId) !== String(record.approvalId) || verified.runId !== record.runId || verified.agentId !== record.agentId || verified.toolName !== record.toolName || verified.argumentsHash !== argumentsHash(record.toolArgs)) throw new Error('Kognita did not verify the approval');
-    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.dispatcher.releaseRun?.(record.runId); throw new Error(`Approval ${verified.status}`); }
-    if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
+    // Mounted tools submit the exact checkpoint to MCP for a fresh governed
+    // decision. Local checkpoint metadata never authorizes a tool.
+    const handler = this.dispatcher.handlers.get(record.toolName)?.handler;
+    let verified;
+    if (mountedCall(handler, record.toolName)) {
+      const pending = record.resumePayload.pending;
+      if (!context.workloadToken || pending.approvalId !== record.approvalId ||
+          pending.argumentsHash !== argumentsHash(record.toolArgs) ||
+          pending.decisionId !== record.decisionId || pending.evidenceId !== record.evidenceId ||
+          pending.agentId !== record.agentId || pending.runId !== record.runId ||
+          pending.toolName !== record.toolName) throw new Error('Invalid mounted checkpoint');
+      verified = { approvalId: pending.approvalId, decisionId: pending.decisionId, evidenceId: pending.evidenceId };
+    } else {
+      verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval: approvalTokenOrVerification, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: argumentsHash(record.toolArgs) }, context);
+      if (verified.decisionId !== record.decisionId || verified.evidenceId !== record.evidenceId || String(verified.approvalId) !== String(record.approvalId) || verified.runId !== record.runId || verified.agentId !== record.agentId || verified.toolName !== record.toolName || verified.argumentsHash !== argumentsHash(record.toolArgs)) throw new Error('Kognita did not verify the approval');
+      if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.dispatcher.releaseRun?.(record.runId); throw new Error(`Approval ${verified.status}`); }
+      if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
+    }
     if (activeRuns.get(this).has(runId)) throw new Error('Run already active');
     // If Kognita or its proxy asks for a further approval instead of running the tool, that approval replaces this one.
     let claimed = false; let started = false;
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });
     const claim = async () => { if (!claimed) { await this.checkpointStore.claimResuming(checkpointId); claimed = true; this.claimedCheckpointId = checkpointId; } };
-    const handOver = async successor => { await claim(); await close(successor); };
+    let successorId;
+    const handOver = async successor => {
+      await claim();
+      successorId = successor.checkpointId;
+      await close(successor);
+    };
     this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, handOver);
     try {
       const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, releaseHold, workloadToken: options.workloadToken, beforeHandler: async () => { await claim(); started = true; }, confirmedHold: () => { started = false; }, afterHandler: async () => { if (started) await close(); }, retryable: async () => !started && ['pending', 'approved', ...(claimed ? ['resuming'] : [])].includes((await this.checkpointStore.get(checkpointId))?.status) });
@@ -229,7 +249,12 @@ export class GovernedRuntime {
         try { await close(); } catch { /* keep the claim closed to the retry path only when the write succeeds */ }
       } else if (claimed && !close.isClosed()) {
         // No handler ran and the next approval was not saved, so this approval can be retried.
-        if ((await this.checkpointStore.get(checkpointId))?.status === 'resuming') await this.checkpointStore.releaseResuming(checkpointId);
+        if ((await this.checkpointStore.get(checkpointId))?.status === 'resuming') {
+          // A store can lose its acknowledgement after persisting a successor.
+          // Never reopen the old continuation while that successor exists.
+          if (successorId && await this.checkpointStore.get(successorId)) await close();
+          else await this.checkpointStore.releaseResuming(checkpointId);
+        }
       }
       throw error;
     } finally { if (this.suspensionGuards.get(runId) === handOver) this.suspensionGuards.delete(runId); }
@@ -377,8 +402,9 @@ function approvalArguments(tool, args, workloadToken) {
   const clean = value => redactBearer(value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]')).replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
   const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,safe(v,k)])); return typeof value === 'string' ? clean(value) : value; };
   if ((tool === 'propose' || tool === 'apply_proposal') && args?.payload !== undefined) {
-    const payload = JSON.stringify(safe(args.payload));
-    return { ...(tool === 'apply_proposal' ? { proposal_id: safe(args.proposal_id) } : {}),
+    const { payload: original, ...rest } = args;
+    const payload = JSON.stringify(safe(original));
+    return { ...safe(rest),
       kind: safe(args.kind), payloadBytes: Buffer.byteLength(JSON.stringify(args.payload)), payloadPreview: payload.slice(0, 8192), truncated: payload.length > 8192 }; }
   if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = redactBearer(content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]')).replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
   if (tool === 'shell_execute' || tool === 'shell_exec') { const { secrets, ...rest } = args; return { ...safe(rest), ...(secrets ? { secrets: Object.fromEntries(Object.entries(secrets).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }

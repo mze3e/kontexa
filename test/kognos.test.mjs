@@ -55,7 +55,7 @@ async function fixture(t, options = {}) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
-  const config = { ...(options.delegationId ? { delegationId: options.delegationId } : {}), proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: 70, maxOutputBytes: 1024, maxFileBytes: options.maxFileBytes ?? 256 } };
+  const config = { ...(options.delegationId ? { delegationId: options.delegationId, allowWrites: options.allowWrites ?? false } : {}), proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: 70, maxOutputBytes: 1024, maxFileBytes: options.maxFileBytes ?? 256 } };
   const definitions = registerKognosTools(dispatcher, config);
   const client = new KognosClient({ dispatcher, ...config });
   return { url, dispatcher, config, definitions, client, requests, events };
@@ -279,7 +279,7 @@ test('a mounted timeout becomes a failed tool result in the runtime', async t =>
 });
 
 test('mounted timeout claims the continuation and stops ambiguous writes', async t => {
-  const f = await fixture(t, { delegationId: 'grant', mcp() {} });
+  const f = await fixture(t, { delegationId: 'grant', allowWrites: true, mcp() {} });
   let claims = 0;
   const beforeHandler = async () => { claims++; };
   await assert.rejects(f.dispatcher.dispatch({ toolName: 'whoami', args: {}, context, beforeHandler }),
@@ -292,7 +292,7 @@ test('mounted timeout claims the continuation and stops ambiguous writes', async
 
 test('application preview keeps the proposal ID and bounds the payload', async t => {
   const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
-  const f = await fixture(t, { delegationId: 'grant', tool: 'apply_proposal', maxFileBytes: 20000,
+  const f = await fixture(t, { delegationId: 'grant', allowWrites: true, tool: 'apply_proposal', maxFileBytes: 20000,
     args: { proposal_id: 'p1', kind: 'relationship', payload: { text: 'x'.repeat(9000) } },
     mcp(req, res, body) {
       res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'hold',
@@ -346,10 +346,10 @@ test('custom application handlers can hold without a payload', async t => {
   assert.deepEqual((await store.get(checkpoint.checkpointId)).redactedArguments, { ref: 'custom' });
 });
 
-test('a confirmed write hold survives a failed successor save', async t => {
+for (const persisted of [false, true]) test('successor save failure with persisted=' + persisted, async t => {
   const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
   let calls = 0;
-  const f = await fixture(t, { delegationId: 'grant', tool: 'propose', args: { kind: 'relationship', payload: {} },
+  const f = await fixture(t, { delegationId: 'grant', allowWrites: true, tool: 'propose', args: { kind: 'relationship', payload: {} },
     mcp(req, res, body) {
       const data = { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: ++calls === 1 ? 'approval' : 'next',
         expiresAt: '2099-01-01T00:00:00Z' };
@@ -357,7 +357,10 @@ test('a confirmed write hold survives a failed successor save', async t => {
     } });
   class Store extends InMemoryCheckpointStore {
     async save(record) {
-      if (calls === 2) throw new Error('storage failed');
+      if (calls === 2) {
+        if (persisted) await super.save(record);
+        throw new Error('storage failed');
+      }
       return super.save(record);
     }
   }
@@ -370,8 +373,37 @@ test('a confirmed write hold survives a failed successor save', async t => {
   const resume = () => runtime.resumeFromCheckpoint(checkpoint.checkpointId, 'proof', { workloadToken: context.workloadToken });
   await assert.rejects(resume(), /storage failed/);
   const original = await store.get(checkpoint.checkpointId);
+  if (persisted) {
+    assert.equal(original.status, 'resumed');
+    assert.equal((await store.findByApprovalId('next')).status, 'pending');
+    await assert.rejects(resume(), /not pending/);
+    return;
+  }
   assert.ok(original.resumePayload);
   assert.ok(['pending', 'approved'].includes(original.status));
   assert.equal((await resume()).status, 'suspended');
   assert.equal((await store.get(checkpoint.checkpointId)).status, 'resumed');
+});
+
+test('read-only mounts cannot send proposals and ALLOW needs both references', async t => {
+  const responses = [{ decisionId: 'd' }, { evidenceId: 'e' }];
+  const f = await fixture(t, { delegationId: 'grant', mcp(req, res, body) {
+    const governance = { outcome: 'ALLOW', ...responses.shift(), citations: ['policy'] };
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { _meta: { governance } } }));
+  } });
+  assert.deepEqual(f.client.tools, ['whoami', 'get_context_pack', 'get_passage']);
+  for (const name of ['propose', 'apply_proposal', 'propose']) {
+    await assert.rejects(f.client.call(name, {}, context), /not allowed/);
+  }
+  assert.equal(f.requests.length, 0);
+  for (let i = 0; i < 2; i++) await assert.rejects(f.client.call('whoami', {}, context));
+});
+
+test('mounted refusal never records a credential in citations', async t => {
+  const f = await fixture(t, { delegationId: 'grant', mcp(req, res, body) {
+    const data = { ...refs, outcome: 'DENY', citations: [context.workloadToken, 'policy'] };
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'hold', data } }));
+  } });
+  await assert.rejects(f.client.call('whoami', {}, context), error =>
+    error.outcome === 'DENY' && !JSON.stringify(error.citations).includes(context.workloadToken));
 });
