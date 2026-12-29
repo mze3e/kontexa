@@ -1,4 +1,4 @@
-import { mountedCall } from './kognos.js';
+import { mountedCall, confirmedNotStarted } from './kognos.js';
 import { createHash } from 'node:crypto';
 import { validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
 import { statedOutcomes, strongestOutcome, outcomeToBoundary } from './evolve.js';
@@ -23,7 +23,7 @@ export class ToolDispatcher {
     this.handlers = new Map();
   }
   register(name, handler, profileHash, validate, normalize, binding = {}) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); if (this.handlers.has(name)) throw new Error('Duplicate tool registration'); this.handlers.set(name, { handler, profileHash, validate, normalize, requiredPermissions: binding.requiredPermissions ?? handler.requiredPermissions, requiredScopes: binding.requiredScopes ?? handler.requiredScopes, ...binding }); }
-  async dispatch({ toolName, args, context, approval, onDecision, beforeHandler }) {
+  async dispatch({ toolName, args, context, approval, onDecision, beforeHandler, onNotStarted }) {
     if (typeof toolName !== 'string' || !toolName || !context?.agentId || !context?.runId) throw new GovernedToolError('Tool and run identity are required');
     const keys = ['runId', 'sessionId', 'agentId', 'useCase', 'workloadToken', 'purpose', 'subject', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions', 'skill', 'profileHash'];
     const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
@@ -48,6 +48,7 @@ export class ToolDispatcher {
       try {
         result = await invoke(args, freeze({ ...context, governance: metadata }));
       } catch (error) {
+        if (mutating && confirmedNotStarted(error)) onNotStarted?.();
         if (!error.governanceOutcome) {
           // An ambiguous write must stop the continuation until reconciled.
           if (mutating) throw new GovernedToolError('Kognos write outcome unknown. Reconcile before retrying.');

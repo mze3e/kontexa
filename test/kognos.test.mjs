@@ -326,6 +326,14 @@ test('resumed mounted read timeout consumes its checkpoint exactly once', async 
   });
   const { checkpoint } = await runtime.run({ model: 'm', messages: [], ...context });
   const resume = () => runtime.resumeFromCheckpoint(checkpoint.checkpointId, 'proof', { workloadToken: context.workloadToken });
+  const pending = store.items[checkpoint.checkpointId].resumePayload.pending;
+  for (const field of ['agentId', 'runId', 'toolName', 'argumentsHash', 'approvalId', 'decisionId', 'evidenceId']) {
+    const old = pending[field];
+    pending[field] = 'unrelated';
+    await assert.rejects(resume(), /Invalid mounted checkpoint/);
+    pending[field] = old;
+    assert.equal(calls, 1);
+  }
   assert.equal((await resume()).status, 'finished');
   assert.equal((await store.get(checkpoint.checkpointId)).status, 'resumed');
   await assert.rejects(resume(), /not pending/);
@@ -391,6 +399,8 @@ test('read-only mounts cannot send proposals and ALLOW needs both references', a
     const governance = { outcome: 'ALLOW', ...responses.shift(), citations: ['policy'] };
     res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { _meta: { governance } } }));
   } });
+  const writable = new KognosClient({ dispatcher: f.dispatcher, ...f.config, allowWrites: true });
+  assert.notEqual(f.client.profileHash, writable.profileHash);
   assert.deepEqual(f.client.tools, ['whoami', 'get_context_pack', 'get_passage']);
   for (const name of ['propose', 'apply_proposal', 'propose']) {
     await assert.rejects(f.client.call(name, {}, context), /not allowed/);

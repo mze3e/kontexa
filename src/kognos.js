@@ -139,6 +139,8 @@ function governanceOutcome(value, status, accessToken) {
 }
 // Only handlers created here can use proxy release. A binding flag supplied
 // by an arbitrary registered tool must never skip its own decision.
+const notStarted = new WeakSet();
+export const confirmedNotStarted = error => notStarted.has(error);
 const mounted = new WeakMap();
 export function mountedCall(handler, name) {
   const entry = mounted.get(handler);
@@ -198,7 +200,22 @@ export class KognosClient {
         } : this.direct ? {} : { ...contextHeaders({ ...context, workloadToken: undefined }), 'X-Kognita-Purpose': context.purpose }; const sessionKey = JSON.stringify([context.runId, context.agentId, context.principalId ?? null]); this.activeSessions.add(sessionKey); const sessionId = this.sessions.get(sessionKey); const response = await this.fetch(url.href, { method: 'POST', redirect: 'error', signal: controller.signal, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION, ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}), ...identity, ...(accessToken && !this.#delegationId ? { Authorization: `Bearer ${accessToken}` } : {}) }, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: callArgs, _meta: meta } }) });
         if (response.status === 404) { this.sessions.delete(sessionKey); this.liveRuns?.delete(sessionKey); } else { const session = response.headers.get('mcp-session-id'); if (session) { this.sessions.delete(sessionKey); this.sessions.set(sessionKey, session); this.liveRuns ??= new Set(); this.liveRuns.add(sessionKey); while (this.sessions.size > 64) { const oldest = [...this.sessions.keys()].find(key => !this.activeSessions.has(key) && !this.liveRuns.has(key)); if (!oldest) break; this.sessions.delete(oldest); } } }
         let size = 0; const chunks = []; if (response.body) for await (const chunk of response.body) { size += chunk.length; if (size > this.profile.maxOutputBytes) throw new Error('MCP response exceeds limit'); chunks.push(Buffer.from(chunk)); }
-        let data; const raw = Buffer.concat(chunks).toString('utf8'); try { if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) { const messages = raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(JSON.parse); data = messages.find(message => message.id === id); } else data = JSON.parse(raw); } catch { governanceOutcome(undefined, response.status); throw new Error('Invalid MCP response'); } governanceOutcome(data, response.status, accessToken); if (!response.ok) throw new Error('MCP request failed');
+        let data; const raw = Buffer.concat(chunks).toString('utf8'); try { if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) { const messages = raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(JSON.parse); data = messages.find(message => message.id === id); } else data = JSON.parse(raw); } catch { governanceOutcome(undefined, response.status); throw new Error('Invalid MCP response'); }
+        const detail = data?.error?.data;
+        const bound = this.#delegationId && data?.jsonrpc === '2.0' && data.id === id &&
+          !Object.hasOwn(data, 'result') && knownId(detail?.decisionId) && knownId(detail?.evidenceId);
+        const rejected = response.status === 403 && data?.error?.code === -32003 &&
+          detail?.outcome === 'DENY' && detail.credentialRejected === true;
+        const cancelled = response.status === 502 && data?.error?.code === -32002 &&
+          detail?.writeNotStarted === true && !detail.outcome;
+        if (bound && (rejected || cancelled)) {
+          const error = Object.assign(new Error('Mounted write did not start'), {
+            governanceOutcome: 'DENY', decisionId: detail.decisionId, evidenceId: detail.evidenceId
+          });
+          notStarted.add(error);
+          throw error;
+        }
+        governanceOutcome(data, response.status, accessToken); if (!response.ok) throw new Error('MCP request failed');
         // Alone, Kognos says why it refused, so that the agent can correct its call.
         if (this.direct && data?.result?.isError === true) { const reason = data.result.content?.[0]?.text; if (typeof reason === 'string') throw Object.assign(new Error(scrubSecrets(reason, [accessToken], { nested: true }).slice(0, 300)), { refusal: true }); }
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result') || data.result?.isError) throw new Error('MCP request failed');

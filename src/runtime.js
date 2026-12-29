@@ -283,7 +283,7 @@ export class GovernedRuntime {
     try {
       // This attempt can still fail and be retried from the saved state, so its handle is usable only once it has claimed the approval.
       const claim = options.beforeHandler && (async () => { await options.beforeHandler(); const applySettled = unclaimedHandles.get(handle); unclaimedHandles.delete(handle); applySettled?.(); });
-      const result = await this.tool(state, toolCall, approval, claim, options.afterHandler);
+      const result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold);
       // Only a confirmed hold on the original call proves that the preclaimed
       // write did not run. Keep the claim until the atomic handoff succeeds.
       if (result.status === 'suspended') options.confirmedHold?.();
@@ -316,7 +316,7 @@ export class GovernedRuntime {
     this.emit('RUN_SUSPENDED', { runId: state.context.runId, ...eventCheckpoint, ...refs });
     return { status: 'suspended', checkpoint, ...refs };
   }
-  async tool(state, call, approval, beforeHandler, afterHandler) {
+  async tool(state, call, approval, beforeHandler, afterHandler, onNotStarted) {
     if (!call?.id || !call.function?.name || typeof call.function.arguments !== 'string') throw new Error('Invalid tool call');
     if (state.allowedTools && !state.allowedTools.includes(call.function.name)) throw new Error('Tool outside run allowlist');
     const entry = this.dispatcher.handlers.get(call.function.name);
@@ -327,7 +327,7 @@ export class GovernedRuntime {
     let args; try { args = JSON.parse(call.function.arguments); } catch { const result = { status: 'executed', failed: true, result: { error: 'Invalid tool arguments' } }; this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, error: result.result }); state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result) }); return result; }
     const guard = this.toolGuards?.get(state.context.runId);
     const before = guard || beforeHandler ? async () => { if (guard) await guard(); if (beforeHandler) await beforeHandler(); } : beforeHandler;
-    let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onDecision: refs => {
+    let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onNotStarted, onDecision: refs => {
       this.emit('TOOL_CALL_START', { runId: state.context.runId, toolCallId: call.id, toolName: call.function.name, ...refs });
       this.emit('TOOL_CALL_ARGS', { runId: state.context.runId, toolCallId: call.id, args: approvalArguments(call.function.name, args, state.context.workloadToken), ...refs });
     } }); } catch (error) { if ((beforeHandler && error.validationFailed) || (!error.handlerFailed && !error.validationFailed)) throw error; result = { status: 'executed', failed: true, result: { error: error.message, ...(this.mode === 'local' ? {} : eventRefs(error)) }, ...eventRefs(error) }; }
