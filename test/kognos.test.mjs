@@ -309,3 +309,39 @@ test('application preview keeps the proposal ID and bounds the payload', async t
   assert.equal(card.payloadPreview.length, 8192);
   assert.equal(card.truncated, true);
 });
+
+test('resumed mounted read timeout consumes its checkpoint exactly once', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+  let calls = 0;
+  const f = await fixture(t, { delegationId: 'grant', tool: 'whoami', args: {},
+    mcp(req, res, body) {
+      if (++calls > 1) return;
+      const data = { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'approval', expiresAt: '2099-01-01T00:00:00Z' };
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'hold', data } }));
+    } });
+  const store = new InMemoryCheckpointStore();
+  const runtime = new GovernedRuntime({
+    manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store
+  });
+  const { checkpoint } = await runtime.run({ model: 'm', messages: [], ...context });
+  const resume = () => runtime.resumeFromCheckpoint(checkpoint.checkpointId, 'proof', { workloadToken: context.workloadToken });
+  assert.equal((await resume()).status, 'finished');
+  assert.equal((await store.get(checkpoint.checkpointId)).status, 'resumed');
+  await assert.rejects(resume(), /not pending/);
+  assert.equal(calls, 2);
+});
+
+test('custom application handlers can hold without a payload', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+  const f = await fixture(t, { outcome: 'HUMAN_APPROVAL', tool: 'apply_proposal', args: { ref: 'custom' } });
+  const dispatcher = new GovernedToolDispatcher({ proxyUrl: f.url });
+  dispatcher.register('apply_proposal', async () => assert.fail('approval required'));
+  const store = new InMemoryCheckpointStore();
+  const runtime = new GovernedRuntime({
+    manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher, checkpointStore: store
+  });
+  const { checkpoint } = await runtime.run({ model: 'm', messages: [], ...context });
+  assert.deepEqual((await store.get(checkpoint.checkpointId)).redactedArguments, { ref: 'custom' });
+});
