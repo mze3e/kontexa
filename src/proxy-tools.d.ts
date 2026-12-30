@@ -7,3 +7,8 @@ export declare function createProxyToolHandler(config: {
   credential: string;
   tools: Record<string, (args: unknown, identity: ProxyIdentity) => object | Promise<object>>;
 }): RequestListener;
+export declare function createProxyFileHandler(config: {
+  credential: string;
+  bindings: Array<{identity: Omit<ProxyIdentity, 'decisionId'>; workspaceRoot: string;
+    files: string[]; maxFileBytes?: number}>;
+}): Promise<RequestListener>;

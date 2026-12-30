@@ -32,3 +32,56 @@ export function createProxyToolHandler({ credential, tools }) {
     } catch { return reply(502, {}); }
   };
 }
+
+// Load a host-selected manifest once. Requests never choose a filesystem path
+// to open, and cannot observe subsequent edits or newly created files.
+export async function createProxyFileHandler({ credential, bindings }) {
+  const { registerGovernedTools } = await import('./tools.js');
+  const { lstat } = await import('node:fs/promises');
+  const { resolve, isAbsolute } = await import('node:path');
+  const fields = ['agentId', 'principalId', 'purpose', 'delegationId', 'runId'];
+  const key = identity => JSON.stringify(fields.map(field => identity[field]));
+  const scopes = new Map();
+  if (!Array.isArray(bindings) || !bindings.length) throw new TypeError('File bindings required');
+  for (const { identity, workspaceRoot, files, maxFileBytes = 65536 } of bindings) {
+    if (!fields.every(field => typeof identity?.[field] === 'string' && identity[field].trim()) ||
+        scopes.has(key(identity)) || !Array.isArray(files) || !files.length ||
+        files.length > 256 || !isAbsolute(workspaceRoot) || !Number.isSafeInteger(maxFileBytes) ||
+        maxFileBytes < 1 || maxFileBytes > 1048576) throw new TypeError('Invalid workspace binding');
+    let read;
+    registerGovernedTools({ register(name, handler) { if (name === 'file_read') read = handler; } },
+      { profile: { workspaceRoot, readOnly: true, maxFileBytes } });
+    const snapshot = new Map();
+    let total = 0;
+    for (const path of files) {
+      if (typeof path !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(path) ||
+          snapshot.has(path)) throw new TypeError('Invalid manifest entry');
+      const info = await lstat(resolve(workspaceRoot, path));
+      if (!info.isFile() || info.nlink !== 1) throw new TypeError('Expected a single-link regular file');
+      const value = await read({ path });
+      total += Buffer.byteLength(value);
+      if (total > 4194304 || value.includes(credential)) throw new Error('Invalid workspace contents');
+      snapshot.set(path, value);
+    }
+    scopes.set(key(identity), snapshot);
+  }
+  const result = text => ({ content: [{ type: 'text', text }] });
+  const scope = (args, identity) => {
+    const files = scopes.get(key(identity));
+    if (!files || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Denied');
+    return files;
+  };
+  return createProxyToolHandler({ credential, tools: {
+    file_read(args, identity) {
+      const files = scope(args, identity);
+      if (Object.keys(args).length !== 1 || !files.has(args.path)) throw new Error('Denied');
+      return result(files.get(args.path));
+    },
+    file_list(args, identity) {
+      const files = scope(args, identity);
+      if (Object.keys(args).length && !(Object.keys(args).length === 1 && args.path === '.'))
+        throw new Error('Denied');
+      return result(JSON.stringify([...files.keys()].sort()));
+    }
+  }});
+}
