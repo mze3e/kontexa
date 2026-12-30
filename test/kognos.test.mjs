@@ -522,3 +522,18 @@ test('mounted delegation cannot be mixed with a different or standalone model', 
   }
   assert.equal(f.requests.length, 0);
 });
+
+test('only an explicit credential refusal releases a denied claim', async t => {
+  let flag;
+  const f = await fixture(t, { timeoutMs: 3000, delegationId: 'grant', allowWrites: true, mcp(req, res, body) {
+    res.statusCode = 403;
+    const data = { ...refs, outcome: 'DENY', credentialRejected: flag };
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32003, data } }));
+  } });
+  for (flag of [undefined, false, 'true', true]) {
+    let released = 0;
+    await assert.rejects(f.dispatcher.dispatch({toolName: 'propose', args: {kind:'working',payload:{}},
+      context, beforeHandler: async () => {}, onNotStarted: () => released++ }));
+    assert.equal(released, Number(flag === true));
+  }
+});
