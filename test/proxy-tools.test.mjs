@@ -47,6 +47,9 @@ test('connected checks reject a standing key without displaying it or calling a 
     if (saved === undefined) delete process.env[key]; else process.env[key] = saved;
   }
   assert.throws(() => checkIsolation('https://example.com'), /loopback/);
+  assert.throws(() => checkIsolation('http://user@127.0.0.1'), /loopback relay/);
+  assert.throws(() => checkIsolation('http://:pw@127.0.0.1'), /loopback relay/);
+  assert.throws(() => checkIsolation('ftp://127.0.0.1'), /loopback relay/);
 });
 
 test('additional provider credentials are refused without exposing their values', async () => {
