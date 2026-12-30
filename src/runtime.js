@@ -1,6 +1,6 @@
 import { checkCredentials, checkIsolation } from './connected-preflight.js';
 import { randomUUID, createHash } from 'node:crypto';
-import { rejectCredentials, references, redactBearer } from './common.js';
+import { rejectCredentials, references, redactBearer, visible } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, ToolDispatcher, KognitaMcpDispatcher } from './dispatcher.js';
 import { mountedCall, checkMountedIdentity } from './kognos.js';
@@ -25,6 +25,7 @@ const suspendingHandles = new WeakSet();
 const unclaimedHandles = new WeakMap();
 const usable = handle => !suspendingHandles.has(handle) && !unclaimedHandles.has(handle);
 export class GovernedRuntime {
+  #usedApprovals = new Set();
   constructor(config) {
     rejectCredentials(Object.fromEntries(Object.entries(config ?? {}).filter(([key]) => !['gateway', 'dispatcher', 'events', 'hooks', 'checkpointStore', 'approvalAdapter'].includes(key))));
     validateManifest(config?.manifest);
@@ -321,7 +322,16 @@ export class GovernedRuntime {
         await claim();
         return await this.loop(state, options);
       }
-      const result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold);
+      // Without a store nothing else records that this approval was used. A new process cannot know, so a run that must
+      // survive a restart needs a checkpoint store.
+      const once = options[durableResume] ? null : JSON.stringify([pending.decisionId, pending.evidenceId, pending.argumentsHash]);
+      if (once && this.#usedApprovals.has(once)) throw new Error('Approval already used');
+      if (once) this.#usedApprovals.add(once);
+      let result; try { result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold); } catch (error) {
+        // Kognita did not confirm the approval, so the tool did not start and a later attempt may use it.
+        if (once && !mounted) this.#usedApprovals.delete(once);
+        throw error;
+      }
       if (mounted && result.status === 'executed') activate();
       // Only a confirmed hold on the original call proves that the preclaimed
       // write did not run. Keep the claim until the atomic handoff succeeds.
@@ -472,8 +482,8 @@ function checkResumeOptions(options, context) { for (const key of ['purpose', 's
 
 function approvalArguments(tool, args, workloadToken) {
   const sensitive = /secret|token|password|authorization|cookie|api.?key|private.?key|credential/i;
-  const clean = value => redactBearer(value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]')).replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
-  const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,safe(v,k)])); return typeof value === 'string' ? clean(value) : value; };
+  const clean = value => visible(redactBearer(value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]')).replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]'));
+  const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [visible(k),safe(v,k)])); return typeof value === 'string' ? clean(value) : value; };
   if ((tool === 'propose' || tool === 'apply_proposal') && args?.payload !== undefined) {
     const { payload: original, ...rest } = args;
     const payload = JSON.stringify(safe(original));

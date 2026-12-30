@@ -7,7 +7,7 @@ export class EventStream {
   constructor() { this.listeners = new Set(); this.iterators = new Set(); this.closed = false; }
   subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('Listener required'); this.listeners.add(listener); return () => this.listeners.delete(listener); }
   emit(event) {
-    if (this.closed) throw new Error('Event stream closed');
+    if (this.closed) { if (event?.type === 'RUN_STARTED') throw new Error('Event stream closed'); return; } // A run in progress keeps its result.
     for (const listener of this.listeners) { try { listener(event); } catch { /* Observers cannot interrupt a run. */ } }
     for (const state of this.iterators) { if (state.waiter) { const resolve = state.waiter; state.waiter = null; resolve({ value: event, done: false }); } else state.queue.push(event); }
   }

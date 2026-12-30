@@ -1,4 +1,4 @@
-import { request, references, contextHeaders, rejectCredentials, redactBearer } from './common.js';
+import { bearer, request, references, contextHeaders, rejectCredentials, redactBearer } from './common.js';
 import { argumentsHash } from './dispatcher.js';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -32,7 +32,7 @@ export async function decide(dispatcher, action, args, context) {
   const { workloadToken, tokenExpiresAt, ...publicContext } = context;
   rejectCredentials(publicContext);
   if (dispatcher.mode === 'local') return decisionOf(await dispatcher.decision({ toolName: action, args, hash: argumentsHash(args), context: publicContext }));
-  const response = await request(`${dispatcher.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders({ ...publicContext, workloadToken: undefined }), Authorization: `Bearer ${workloadToken}` }, body: JSON.stringify({ ...publicContext, toolName: action, arguments: args, argumentsHash: argumentsHash(args) }) }, dispatcher.timeoutMs);
+  const response = await request(`${dispatcher.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders({ ...publicContext, workloadToken: undefined }), Authorization: bearer(workloadToken) }, body: JSON.stringify({ ...publicContext, toolName: action, arguments: args, argumentsHash: argumentsHash(args) }) }, dispatcher.timeoutMs);
   if (!response.ok) throw new Error('Kognita decision failed');
   return decisionOf(await response.json());
 }
