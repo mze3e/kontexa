@@ -21,3 +21,10 @@ export declare class GovernedToolDispatcher extends ToolDispatcher {
   fork(): GovernedToolDispatcher;
   decision(request: DecisionRequest): Promise<unknown>;
 }
+export declare class KognitaMcpDispatcher extends ToolDispatcher {
+  constructor(config: { proxyUrl: string; delegationId: string; tools: string[]; timeoutMs?: number });
+  readonly mode: 'kognita';
+  readonly delegationId: string;
+  fork(): never;
+  decision(request: DecisionRequest): Promise<never>;
+}

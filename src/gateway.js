@@ -27,6 +27,7 @@ export class KognitaGatewayClient extends ModelClient {
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new KognitaGatewayError('Invalid timeout');
   }
   get delegated() { return Boolean(this.#delegationId); }
+  matchesDelegation(id) { return Boolean(id) && id === this.#delegationId; }
   async openRun(context = {}) {
     const endpoint = new URL(this.url);
     if (!this.delegated || context.runId !== undefined || (endpoint.protocol !== 'https:' &&

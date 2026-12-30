@@ -32,3 +32,4 @@ export { MCP_PROTOCOL_VERSION, FIRM_BRAIN_TOOLS, DIRECT_BRAIN_TOOLS, KognosClien
 export * from './skills.js';
 export * from './routines.js';
 export * from './delegation.js';
+export * from './proxy-tools.js';
