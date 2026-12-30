@@ -3,12 +3,16 @@ import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, ToolDispatcher } from './dispatcher.js';
 import { mountedCall } from './kognos.js';
-import { ModelClient, KognitaGatewayClient } from './gateway.js';
+import { ModelClient, ModelHold, KognitaGatewayClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
 import { SkillRegistry } from './skills.js';
 import { approvalCloser, withSpentSteps } from './checkpoints.js';
 import { scrub, freeze, localToken, checkApprovals, checkStores } from './step5-common.js';
+const modelStep = 'kognita.model_call';
+const modelRequest = state => ({ model: state.model, messages: state.messages,
+  ...(state.tools === undefined ? {} : { tools: state.tools }) });
+const modelBinding = state => ({ digest: argumentsHash(JSON.parse(JSON.stringify(modelRequest(state)))) });
 const durableResume = Symbol('durableResume');
 const activatedSkill = Symbol('activatedSkill');
 const activeRuns = new WeakMap();
@@ -218,7 +222,7 @@ export class GovernedRuntime {
     // decision. Local checkpoint metadata never authorizes a tool.
     const handler = this.dispatcher.handlers.get(record.toolName)?.handler;
     let verified;
-    if (mountedCall(handler, record.toolName)) {
+    if (record.resumePayload.pending?.modelHold === true || mountedCall(handler, record.toolName)) {
       const pending = record.resumePayload.pending;
       if (!context.workloadToken || pending.approvalId !== record.approvalId ||
           pending.argumentsHash !== argumentsHash(record.toolArgs) ||
@@ -297,6 +301,13 @@ export class GovernedRuntime {
         await options.beforeHandler();
         if (!mounted) activate();
       });
+      if (pending.modelHold === true) {
+        if (!options[durableResume] || !(this.gateway instanceof KognitaGatewayClient) || !this.gateway.delegated ||
+            pending.toolName !== modelStep || this.dispatcher.handlers.has(modelStep) || remainingCalls.length ||
+            pending.argumentsHash !== argumentsHash(modelBinding(state))) throw new Error('Invalid model checkpoint');
+        await claim();
+        return await this.loop(state, options);
+      }
       const result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold);
       if (mounted && result.status === 'executed') activate();
       // Only a confirmed hold on the original call proves that the preclaimed
@@ -353,15 +364,35 @@ export class GovernedRuntime {
     }
     return result;
   }
-  async loop(state) {
+  async loop(state, modelRetry) {
+    if (modelRetry && !modelRetry[durableResume]) throw new Error("Invalid model retry");
     try {
       if (!Number.isSafeInteger(state.maxSteps) || state.maxSteps < 1) throw new Error('Invalid checkpoint step cap');
       state.maxSteps = Math.min(state.maxSteps, this.manifest.stepCap);
-      while (state.steps < Math.min(state.maxSteps, this.manifest.stepCap)) {
+      while (modelRetry || state.steps < Math.min(state.maxSteps, this.manifest.stepCap)) {
         const handle = this.getActiveRunHandle(state.context.runId);
-        if (handle) handle.consumeStep();
-        state.steps++;
-        const response = await this.gateway.complete({ model: state.model, messages: state.messages, ...(state.tools === undefined ? {} : { tools: state.tools }) }, state.context);
+        if (!modelRetry) {
+          if (handle) handle.consumeStep();
+          state.steps++;
+        }
+        let response;
+        try {
+          response = await this.gateway.complete(modelRequest(state), state.context);
+        } catch (error) {
+          if (!(error instanceof ModelHold) || !this.checkpointStore || this.dispatcher.handlers.has(modelStep)) throw error;
+          modelRetry?.confirmedHold?.();
+          const args = modelBinding(state);
+          const pending = { modelHold: true, toolName: modelStep, argumentsHash: argumentsHash(args),
+            runId: state.context.runId, agentId: state.context.agentId, approvalId: error.approvalId,
+            decisionId: error.decisionId, evidenceId: error.evidenceId, expiresAt: error.expiresAt };
+          const call = { function: { name: modelStep, arguments: JSON.stringify(args) } };
+          const suspended = await this.suspend(state, call, [], { ...pending, checkpoint: pending,
+            evolveBoundary: 'Act with approval', citations: scrub(error.citations, state.context.workloadToken) });
+          (this.suspendedRuns ??= new Set()).add(state.context.runId);
+          return suspended;
+        }
+        await modelRetry?.afterHandler?.();
+        modelRetry = undefined;
         const refs = { ...references(response), evolveBoundary: 'Always do' };
         state.updateReferences?.(refs);
         const message = response.choices[0].message;

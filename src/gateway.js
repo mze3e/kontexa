@@ -3,6 +3,12 @@ import { statedOutcomes, strongestOutcome } from './evolve.js';
 // Where model calls go. mode is 'kognita' or 'local', and the runtime refuses to mix them.
 export class ModelClient { get mode() { throw new TypeError('A model connection must state its mode'); } }
 export class KognitaGatewayError extends Error { constructor(message, options) { super(message, options); this.name = 'KognitaGatewayError'; } }
+export class ModelHold extends KognitaGatewayError {
+  constructor(data) {
+    super('Model approval required');
+    Object.assign(this, references(data), { approvalId: data.approvalId, expiresAt: data.expiresAt });
+  }
+}
 export class KognitaGatewayClient extends ModelClient {
   #delegationId;
   get mode() { return 'kognita'; }
@@ -54,6 +60,14 @@ export class KognitaGatewayClient extends ModelClient {
         typeof value !== 'string' || !value.trim() || /[\r\n]/.test(value))) throw new Error('Incomplete delegated model identity');
       const response = await request(`${this.url}/v1/chat/completions`, { method: 'POST',
         headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }, this.timeoutMs);
+      if (this.delegated && response.status === 403 && response.headers.get('x-kognita-governance') === 'required') {
+        const data = await response.json();
+        const hold = data?.governance;
+        if (hold?.outcome === 'HUMAN_APPROVAL' && data.outcome === hold.outcome &&
+            typeof hold.approvalId === 'string' && /^[1-9][0-9]*$/.test(hold.approvalId) &&
+            typeof hold.expiresAt === 'string' && Number.isFinite(Date.parse(hold.expiresAt)))
+          throw new ModelHold(hold);
+      }
       if (!response.ok) throw new Error(`Gateway returned HTTP ${response.status}`);
       const data = await response.json();
       if (this.#delegationId && (response.headers.get('x-kognita-governance') !== 'required' ||
@@ -63,7 +77,7 @@ export class KognitaGatewayClient extends ModelClient {
       if (outcomes.length && strongestOutcome(outcomes) !== 'ALLOW') throw new Error('Kognita did not allow the model call');
       if (!Array.isArray(data.choices) || !data.choices[0]?.message) throw new Error('Invalid completion');
       return data;
-    } catch (cause) { throw new KognitaGatewayError('Kognita gateway request failed', { cause }); }
+    } catch (cause) { if (cause instanceof ModelHold) throw cause; throw new KognitaGatewayError('Kognita gateway request failed', { cause }); }
   }
   async approvalRequest(approvalId, action, body, context = {}) {
     if (!((typeof approvalId === 'string' && approvalId.trim()) || (typeof approvalId === 'number' && Number.isSafeInteger(approvalId) && approvalId >= 0)) || !['verify', 'decision'].includes(action)) throw new TypeError('Invalid approval request');
