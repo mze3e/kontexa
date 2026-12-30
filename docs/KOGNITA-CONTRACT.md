@@ -169,11 +169,18 @@ the operator before retrying.
 ### Delegated model calls
 
 Configure `KognitaGatewayClient` with `gatewayUrl` and a trusted
-`delegationId`. Supply the existing Kognita run ID, agent ID, principal ID,
+`delegationId`. Supply the agent ID, principal ID,
 purpose and workload token in the run context. Scope the delegation to the
 model. The client requires a gateway acknowledgement and a governed ALLOW
 with decision ID, evidence ID and citations. It refuses missing identity,
 old gateways without acknowledgement and all non-ALLOW outcomes.
 
-The model provider is simulated in the paired HTTP test. Opening a run,
+The model provider is simulated in the paired HTTP test. Migration of
 general proxy tools and model approval resumption remain separate work.
+
+When a delegated runtime starts without a run ID, it opens one with
+`POST /v1/runs` and an empty JSON object. The gateway binds the root
+delegation to one budget across retries. Explicit IDs still undergo
+server validation. The paired gateway sets 32 calls and one hour per
+delegation. Use a new authorized delegation for a new budget. A refused
+open stops execution before the model call. Use HTTPS outside loopback.
