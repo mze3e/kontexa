@@ -92,6 +92,9 @@ export class DelegationRunner {
       throw new Error('Checkpoint state conflict');
     }
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: refs.decisionId, evidenceId: refs.evidenceId });
+    // A resuming delegation is already exclusively claimed. Crash recovery
+    // closes that claim, so defer final settlement until the proxy replies.
+    close.reserveMounted = async () => {};
     let settled = false;
     try { const result = await this.execute(parent, child, lineage, runId, refs, credential, workloadToken, restricted, close); settled = true; await close(); return result; }
     catch (error) {
