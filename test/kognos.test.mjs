@@ -55,7 +55,7 @@ async function fixture(t, options = {}) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
   const dispatcher = new GovernedToolDispatcher({ proxyUrl: url });
-  const config = { ...(options.delegationId ? { delegationId: options.delegationId, allowWrites: options.allowWrites ?? false } : {}), proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: 70, maxOutputBytes: 1024, maxFileBytes: options.maxFileBytes ?? 256 } };
+  const config = { ...(options.delegationId ? { delegationId: options.delegationId, allowWrites: options.allowWrites ?? false } : {}), proxyUrl: `${url}/mcp`, profile: { workspaceRoot: process.cwd(), allowedHosts: [`127.0.0.1:${server.address().port}`], allowedSchemes: ['http:'], allowPrivateNetwork: true, timeoutMs: options.timeoutMs ?? 70, maxOutputBytes: 1024, maxFileBytes: options.maxFileBytes ?? 256 } };
   const definitions = registerKognosTools(dispatcher, config);
   const client = new KognosClient({ dispatcher, ...config });
   return { url, dispatcher, config, definitions, client, requests, events };
@@ -454,3 +454,58 @@ test('retryable mounted write cannot lend steps before final release', async t =
   }
   assert.deepEqual(handles, [undefined, undefined]);
 });
+
+test('only a bound proxy proof can release a preclaimed write', async t => {
+  let variant;
+  const f = await fixture(t, { timeoutMs: 3000, delegationId: "grant", allowWrites: true, mcp(req, res, body) {
+    const data = { ...refs, writeNotStarted: true, citations: [context.workloadToken] };
+    const reply = { jsonrpc: '2.0', id: body.id, error: { code: -32002, data } };
+    res.statusCode = 502;
+    variant(reply, data, res);
+    res.end(JSON.stringify(reply));
+  } });
+  for (const [expected, mutate] of [
+    [1, () => {}], [0, reply => { reply.id = 'wrong'; }],
+    [0, reply => { reply.jsonrpc = '1.0'; }], [0, reply => { reply.result = {}; }],
+    [0, reply => { reply.error.code = -32003; }], [0, (_, data) => { delete data.decisionId; }],
+    [0, (_, data) => { delete data.evidenceId; }], [0, (_, data) => { data.writeNotStarted = 'true'; }],
+    [0, (_, data) => { data.outcome = 'ALLOW'; }], [0, (_, data, res) => { res.statusCode = 500; }],
+    [0, (_, data) => { data.outcome = ''; }], [0, (_, data) => { data.outcome = null; }]
+  ]) {
+    variant = mutate;
+    let released = 0;
+    await assert.rejects(f.dispatcher.dispatch({ toolName: 'propose', args: { kind: 'working', payload: {} },
+      context, beforeHandler: async () => {}, onNotStarted: () => { released++; } }),
+      error => !JSON.stringify(error).includes(context.workloadToken));
+    assert.equal(released, expected, String(variant));
+  }
+});
+
+for (const outcome of ['DENY', 'HUMAN_APPROVAL', 'NOT_STARTED', 'unknown']) {
+  test('mounted guard settlement for ' + outcome, async t => {
+    const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+    const history = [];
+    const f = await fixture(t, { timeoutMs: 3000, delegationId: 'grant', allowWrites: true,
+      tool: 'propose', args: { kind: 'working', payload: {} }, mcp(req, res, body) {
+        history.push('proxy');
+        const cancelled = outcome === 'NOT_STARTED';
+        res.statusCode = cancelled ? 502 : outcome === 'unknown' ? 503 : 403;
+        const data = cancelled ? { ...refs, writeNotStarted: true } :
+          { ...refs, outcome, approvalId: 'a', expiresAt: '2099-01-01T00:00:00Z' };
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: cancelled ? -32002 : -32003, data } }));
+      } });
+    const runtime = new GovernedRuntime({
+      manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 },
+      gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher,
+      checkpointStore: new InMemoryCheckpointStore()
+    });
+    const guard = async () => history.push('spent');
+    guard.reserveMounted = async () => history.push('reserved');
+    guard.releaseMounted = async () => history.push('released');
+    runtime.toolGuards = new Map([[context.runId, guard]]);
+    const result = runtime.run({ model: 'm', messages: [], ...context });
+    if (outcome === 'HUMAN_APPROVAL') assert.equal((await result).status, 'suspended');
+    else await assert.rejects(result);
+    assert.deepEqual(history, ['reserved', 'proxy', outcome === 'unknown' ? 'spent' : 'released']);
+  });
+}

@@ -139,6 +139,8 @@ function governanceOutcome(value, status, accessToken) {
 }
 // Only handlers created here can use proxy release. A binding flag supplied
 // by an arbitrary registered tool must never skip its own decision.
+const refusals = new WeakSet();
+export const confirmedRefusal = error => refusals.has(error);
 const notStarted = new WeakSet();
 export const confirmedNotStarted = error => notStarted.has(error);
 const mounted = new WeakMap();
@@ -207,7 +209,7 @@ export class KognosClient {
         const rejected = response.status === 403 && data?.error?.code === -32003 &&
           detail?.outcome === 'DENY' && detail.credentialRejected === true;
         const cancelled = response.status === 502 && data?.error?.code === -32002 &&
-          detail?.writeNotStarted === true && !detail.outcome;
+          detail?.writeNotStarted === true && !Object.hasOwn(detail, "outcome");
         if (bound && (rejected || cancelled)) {
           const error = Object.assign(new Error('Mounted write did not start'), {
             governanceOutcome: 'DENY', decisionId: knownId(detail.decisionId), evidenceId: knownId(detail.evidenceId),
@@ -216,7 +218,14 @@ export class KognosClient {
           notStarted.add(error);
           throw error;
         }
-        governanceOutcome(data, response.status, accessToken); if (!response.ok) throw new Error('MCP request failed');
+        try { governanceOutcome(data, response.status, accessToken); }
+        catch (error) {
+          if (bound && response.status === 403 && data.error.code === -32003 &&
+              ['DENY', 'ESCALATE', 'HUMAN_APPROVAL'].includes(detail.outcome) &&
+              detail.outcome === error.governanceOutcome) refusals.add(error);
+          throw error;
+        }
+        if (!response.ok) throw new Error('MCP request failed');
         // Alone, Kognos says why it refused, so that the agent can correct its call.
         if (this.direct && data?.result?.isError === true) { const reason = data.result.content?.[0]?.text; if (typeof reason === 'string') throw Object.assign(new Error(scrubSecrets(reason, [accessToken], { nested: true }).slice(0, 300)), { refusal: true }); }
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result') || data.result?.isError) throw new Error('MCP request failed');
