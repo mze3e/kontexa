@@ -120,6 +120,17 @@ export class GovernedToolDispatcher extends ToolDispatcher {
   }
 }
 
+// Only a complete refusal from the proxy that names one pending approval is a hold. Anything else stays uncertain.
+function heldCall(response, data, id) {
+  const hold = data?.error?.data;
+  if (response.status !== 403 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'result') ||
+      data.error.code !== -32003 || data.error.message !== 'HUMAN_APPROVAL' || hold?.outcome !== 'HUMAN_APPROVAL' ||
+      typeof hold.approvalId !== 'string' || !/^[1-9][0-9]*$/.test(hold.approvalId) ||
+      typeof hold.expiresAt !== 'string' || !Number.isFinite(Date.parse(hold.expiresAt))) return null;
+  return { ...references(hold), outcome: 'HUMAN_APPROVAL', evolveBoundary: outcomeToBoundary('HUMAN_APPROVAL'),
+    approvalId: hold.approvalId, expiresAt: hold.expiresAt };
+}
+
 // Explicit allowlist. No local handlers and no decision-then-execute fallback.
 export class KognitaMcpDispatcher extends ToolDispatcher {
   #delegationId;
@@ -160,10 +171,21 @@ export class KognitaMcpDispatcher extends ToolDispatcher {
     rejectCredentials(args);
     const id = randomUUID();
     const body = JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', id, params: { name: toolName, arguments: args } });
+    let hash;
+    try { hash = argumentsHash(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { validationFailed: true }); }
     if (beforeHandler) await beforeHandler();
     try {
       const response = await request(this.#endpoint, { method: 'POST', headers, body }, this.timeoutMs);
       const data = await response.json();
+      const hold = heldCall(response, data, id);
+      if (hold) {
+        // Kognita states that the call waits, so the tool host was not reached.
+        const { approvalId, expiresAt, ...decision } = hold;
+        onDecision?.(decision);
+        return { status: 'suspended', ...decision, checkpoint: { decisionId: decision.decisionId, evidenceId: decision.evidenceId,
+          agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash, profileHash: entry.profileHash,
+          approvalId, expiresAt, requestedAt: new Date().toISOString() } };
+      }
       if (response.status !== 200 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'error') ||
           data.result?.isError || data.result?._meta?.governance?.outcome !== 'ALLOW') throw new Error();
       const refs = references(data.result._meta.governance);
