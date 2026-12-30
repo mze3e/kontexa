@@ -417,3 +417,40 @@ test('mounted refusal never records a credential in citations', async t => {
   await assert.rejects(f.client.call('whoami', {}, context), error =>
     error.outcome === 'DENY' && !JSON.stringify(error.citations).includes(context.workloadToken));
 });
+
+test('confirmed credential refusal preserves normalized references and safe citations', async t => {
+  const f = await fixture(t, { delegationId: 'grant', allowWrites: true, mcp(req, res, body) {
+    res.statusCode = 403;
+    const data = { decisionId: 12, evidenceId: 34, outcome: 'DENY', credentialRejected: true,
+      citations: ['policy', context.workloadToken] };
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32003, data } }));
+  } });
+  await assert.rejects(f.client.call('propose', { kind: 'working', payload: {} }, context), error =>
+    error.decisionId === '12' && error.evidenceId === '34' && error.citations.includes('policy') &&
+    !JSON.stringify(error.citations).includes(context.workloadToken));
+});
+
+test('retryable mounted write cannot lend steps before final release', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+  const handles = [];
+  let count = 0;
+  const f = await fixture(t, { delegationId: 'grant', allowWrites: true, tool: 'propose',
+    args: { kind: 'working', payload: {} }, mcp(req, res, body) {
+      if (count++) handles.push(runtime.getActiveRunHandle(context.runId));
+      res.statusCode = 403;
+      const data = count === 1 ? { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'ticket',
+        expiresAt: '2099-01-01T00:00:00Z' } : { ...refs, outcome: 'DENY', credentialRejected: true };
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32003, data } }));
+    } });
+  const store = new InMemoryCheckpointStore();
+  const runtime = new GovernedRuntime({
+    manifest: { agentId: 'agent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 3 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: f.url }), dispatcher: f.dispatcher, checkpointStore: store
+  });
+  const { checkpoint } = await runtime.run({ model: 'm', messages: [], ...context });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(runtime.resumeFromCheckpoint(checkpoint.checkpointId, 'retry',
+      { workloadToken: context.workloadToken }), /did not start/);
+  }
+  assert.deepEqual(handles, [undefined, undefined]);
+});

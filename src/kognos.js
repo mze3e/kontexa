@@ -210,7 +210,8 @@ export class KognosClient {
           detail?.writeNotStarted === true && !detail.outcome;
         if (bound && (rejected || cancelled)) {
           const error = Object.assign(new Error('Mounted write did not start'), {
-            governanceOutcome: 'DENY', decisionId: detail.decisionId, evidenceId: detail.evidenceId
+            governanceOutcome: 'DENY', decisionId: knownId(detail.decisionId), evidenceId: knownId(detail.evidenceId),
+            ...(Array.isArray(detail.citations) ? { citations: scrubSecrets(detail.citations, [accessToken], { nested: true }) } : {})
           });
           notStarted.add(error);
           throw error;

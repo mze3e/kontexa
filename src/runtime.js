@@ -281,9 +281,20 @@ export class GovernedRuntime {
     if (state.context.skill) { this.activeSkills ??= new Map(); this.activeSkills.set(state.context.runId, state.context.skill); }
     if (state.context.lineage) { this.lineages ??= new Map(); this.lineages.set(state.context.runId, state.context.lineage); }
     try {
-      // This attempt can still fail and be retried from the saved state, so its handle is usable only once it has claimed the approval.
-      const claim = options.beforeHandler && (async () => { await options.beforeHandler(); const applySettled = unclaimedHandles.get(handle); unclaimedHandles.delete(handle); applySettled?.(); });
+      // A mounted claim can roll back on a confirmed refusal. Do not
+      // lend its step budget to children while the proxy is deciding.
+      const mounted = mountedCall(this.dispatcher.handlers.get(pending.toolName)?.handler, pending.toolName);
+      const activate = () => {
+        const applySettled = unclaimedHandles.get(handle);
+        unclaimedHandles.delete(handle);
+        applySettled?.();
+      };
+      const claim = options.beforeHandler && (async () => {
+        await options.beforeHandler();
+        if (!mounted) activate();
+      });
       const result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold);
+      if (mounted && result.status === 'executed') activate();
       // Only a confirmed hold on the original call proves that the preclaimed
       // write did not run. Keep the claim until the atomic handoff succeeds.
       if (result.status === 'suspended') options.confirmedHold?.();
