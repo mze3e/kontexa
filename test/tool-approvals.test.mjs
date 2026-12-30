@@ -6,7 +6,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
-import { FileCheckpointStore, GovernedRuntime, KognitaGatewayClient, KognitaMcpDispatcher } from '../src/index.js';
+import { DelegationRunner, FileCheckpointStore, GovernedRuntime, KognitaGatewayClient, KognitaMcpDispatcher, RoutineRegistry, RoutineRunner } from '../src/index.js';
 
 const later = () => new Date(Date.now() + 60000).toISOString();
 const refs = { decisionId: '7', evidenceId: '8', citations: ['TOOL-HOLD'] };
@@ -50,7 +50,7 @@ async function start(t, replies) {
     checkpointStore: new FileCheckpointStore(path.join(folder, 'c.json')), manifest: { agentId: 'a', useCase: 'p', authorityLevel: 'Act with approval', stepCap: 3 } });
   const run = () => runtime().run({ model: 'm', messages: [{ role: 'user', content: 'hi' }], runId: 'r1', principalId: 'alice', purpose: 'p', workloadToken: 'first' });
   const resume = id => runtime().resumeFromCheckpoint(id, null, { workloadToken: 'fresh' });
-  return { calls, run, resume, dispatcher, folder };
+  return { calls, run, resume, dispatcher, folder, runtime };
 }
 
 test('a held tool call resumes after a restart with the exact call and fresh credentials', { skip: process.platform !== 'linux' }, async t => {
@@ -99,4 +99,11 @@ test('only a complete hold suspends', async t => {
   assert.deepEqual(decisions, []);
   assert.equal((await call()).status, 'suspended');
   assert.deepEqual(decisions, ['HUMAN_APPROVAL']);
+});
+
+test('a routine or child agent is refused before anything is sent to the proxy', async t => {
+  const { runtime } = await start(t, []); const connected = runtime();
+  const refused = /cannot run through the Kognita proxy/;
+  assert.throws(() => new RoutineRunner({ registry: new RoutineRegistry(), dispatcher: connected.dispatcher, runtime: connected }), refused);
+  assert.throws(() => new DelegationRunner({ dispatcher: connected.dispatcher, runtime: connected }), refused);
 });
