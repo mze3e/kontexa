@@ -297,7 +297,7 @@ export class GovernedRuntime {
       if (mounted && result.status === 'executed') activate();
       // Only a confirmed hold on the original call proves that the preclaimed
       // write did not run. Keep the claim until the atomic handoff succeeds.
-      if (result.status === 'suspended') options.confirmedHold?.();
+      if (mounted && result.status === 'suspended') options.confirmedHold?.();
       if (result.status === 'suspended') { const suspended = await this.suspend(state, toolCall, remainingCalls, result); this.suspendedRuns ??= new Set(); this.suspendedRuns.add(state.context.runId); return suspended; }
       for (let i = 0; i < remainingCalls.length; i++) {
         const next = await this.tool(state, remainingCalls[i]);
