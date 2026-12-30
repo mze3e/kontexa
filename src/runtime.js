@@ -337,11 +337,25 @@ export class GovernedRuntime {
     }
     let args; try { args = JSON.parse(call.function.arguments); } catch { const result = { status: 'executed', failed: true, result: { error: 'Invalid tool arguments' } }; this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, error: result.result }); state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result) }); return result; }
     const guard = this.toolGuards?.get(state.context.runId);
-    const before = guard || beforeHandler ? async () => { if (guard) await guard(); if (beforeHandler) await beforeHandler(); } : beforeHandler;
-    let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onNotStarted, onDecision: refs => {
+    let reserved = false; let refused = false;
+    const reserve = guard?.reserveMounted && ['propose', 'apply_proposal'].includes(call.function.name)
+      && mountedCall(entry?.handler, call.function.name);
+    const before = guard || beforeHandler ? async () => {
+      if (reserve) { await guard.reserveMounted(); reserved = true; }
+      else if (guard) await guard();
+      if (beforeHandler) await beforeHandler();
+    } : beforeHandler;
+    let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onNotStarted, onRefusal: () => { refused = true; }, onDecision: refs => {
       this.emit('TOOL_CALL_START', { runId: state.context.runId, toolCallId: call.id, toolName: call.function.name, ...refs });
       this.emit('TOOL_CALL_ARGS', { runId: state.context.runId, toolCallId: call.id, args: approvalArguments(call.function.name, args, state.context.workloadToken), ...refs });
     } }); } catch (error) { if ((beforeHandler && error.validationFailed) || (!error.handlerFailed && !error.validationFailed)) throw error; result = { status: 'executed', failed: true, result: { error: error.message, ...(this.mode === 'local' ? {} : eventRefs(error)) }, ...eventRefs(error) }; }
+    finally {
+      // Keep the durable reservation for any ambiguous transport failure.
+      if (reserved) {
+        if (refused || result?.status === 'suspended') await guard.releaseMounted?.();
+        else await guard();
+      }
+    }
     if (result.status === 'executed') {
       if (afterHandler) await afterHandler();
       this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, ...(result.failed ? { error: result.result } : {}), ...eventRefs(result), ...(Array.isArray(result.result?.sourceCitations) ? { sourceCitations: this.mode === 'local' ? JSON.parse(JSON.stringify(result.result.sourceCitations, withoutReferences)).filter(item => item !== null) : result.result.sourceCitations } : {}) });

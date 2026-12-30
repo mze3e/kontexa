@@ -43,9 +43,14 @@ export class InMemoryCheckpointStore {
   async get(id) { return copy(this.items[id] ?? null); }
   async findByApprovalId(id) { const matches = Object.values(this.items).filter(item => String(item.approvalId) === String(id)); return copy(matches.find(item => ['pending', 'approved', 'resuming'].includes(item.status)) ?? matches[0] ?? null); }
   async listPending(filter = {}, onExpire) { const expiredRecords = []; for (const item of Object.values(this.items)) if (['pending', 'approved'].includes(item.status) && item.expiresAt && (!Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= Date.now())) { const expired = copy(item); transition(this.items, item.checkpointId, 'expired', {}); expiredRecords.push(expired); } notifyExpired(expiredRecords, onExpire); return copy(Object.values(this.items).filter(item => ['pending', 'approved'].includes(item.status) && Object.entries(filter).every(([key, value]) => item[key] === value))); }
-  async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); if (item.kind === 'delegation' || (item.resumePayload?.kind === 'skill' && item.resumePayload.context?.lineage)) return transition(this.items, id, 'resumed', {}); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
+  async recoverResuming(id, staleMs = 30000) { const item = this.items[id]; if (!item || item.status !== 'resuming' || Date.now() - Date.parse(item.claimedAt ?? item.updatedAt) < staleMs) throw new Error('Checkpoint state conflict'); if (item.kind === 'delegation' || item.mountedReserved || (item.resumePayload?.kind === 'skill' && item.resumePayload.context?.lineage)) return transition(this.items, id, 'resumed', {}); item.status = 'approved'; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async releaseResuming(id, { spentSteps } = {}) { const item = this.items[id]; if (!item || item.status !== 'resuming') throw new Error('Checkpoint state conflict'); item.status = 'approved'; if (spentSteps !== undefined && item.resumePayload) item.resumePayload.spentSteps = spentSteps; item.updatedAt = new Date().toISOString(); if (item.expiresAt && Date.parse(item.expiresAt) <= Date.now()) return transition(this.items, id, 'expired', {}); return copy(item); }
   async markApproved(id, resolution) { return transition(this.items, id, 'approved', resolution); }
+  async reserveMounted(id, reserved) {
+    const item = this.items[id];
+    if (item?.status !== 'resuming' || item.toolName !== 'routine.trigger') throw new Error('Checkpoint state conflict');
+    item.mountedReserved = reserved;
+  }
   async claimResuming(id) { return transition(this.items, id, 'resuming', this.items[id]?.resolution ?? {}); }
   async markResumed(id, resolution) { return transition(this.items, id, 'resumed', resolution); }
   async handoff(id, resolution, successor) { const previous = copy(this.items[id]); transition(this.items, id, 'resumed', resolution); try { return await this.save(successor); } catch (error) { this.items[id] = previous; throw error; } }
@@ -76,6 +81,7 @@ export class FileCheckpointStore {
   recoverResuming(id, staleMs) { return this.locked(s => s.recoverResuming(id, staleMs), true); }
   releaseResuming(id, options) { return this.locked(s => s.releaseResuming(id, options), true); }
   markApproved(id, resolution) { return this.locked(s => s.markApproved(id, resolution), true); }
+  reserveMounted(id, reserved) { return this.locked(s => s.reserveMounted(id, reserved), true); }
   claimResuming(id) { return this.locked(s => s.claimResuming(id), true); }
   markResumed(id, resolution) { return this.locked(s => s.markResumed(id, resolution), true); }
   handoff(id, resolution, successor) { return this.locked(s => s.handoff(id, resolution, successor), true); }
