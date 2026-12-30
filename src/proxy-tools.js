@@ -43,9 +43,10 @@ export async function createProxyFileHandler({ credential, bindings }) {
   const key = identity => JSON.stringify(fields.map(field => identity[field]));
   const scopes = new Map();
   if (!Array.isArray(bindings) || !bindings.length) throw new TypeError('File bindings required');
-  for (const { identity, workspaceRoot, files, maxFileBytes = 65536 } of bindings) {
+  const levels = ['C0', 'C1', 'C2'];
+  for (const { identity, workspaceRoot, files, maxClassification, maxFileBytes = 65536 } of bindings) {
     if (!fields.every(field => typeof identity?.[field] === 'string' && identity[field].trim()) ||
-        scopes.has(key(identity)) || !Array.isArray(files) || !files.length ||
+        scopes.has(key(identity)) || !levels.includes(maxClassification) || !Array.isArray(files) || !files.length ||
         files.length > 256 || !isAbsolute(workspaceRoot) || !Number.isSafeInteger(maxFileBytes) ||
         maxFileBytes < 1 || maxFileBytes > 1048576) throw new TypeError('Invalid workspace binding');
     let read;
@@ -53,19 +54,25 @@ export async function createProxyFileHandler({ credential, bindings }) {
       { profile: { workspaceRoot, readOnly: true, maxFileBytes } });
     const snapshot = new Map();
     let total = 0;
-    for (const path of files) {
+    for (const { path, classification } of files) {
+      // Restricted (C3) material is never served, whatever the binding says.
+      if (!levels.includes(classification) || levels.indexOf(classification) > levels.indexOf(maxClassification))
+        throw new TypeError('File classification exceeds the binding');
       if (typeof path !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(path) ||
           snapshot.has(path)) throw new TypeError('Invalid manifest entry');
       const info = await lstat(resolve(workspaceRoot, path));
       if (!info.isFile() || info.nlink !== 1) throw new TypeError('Expected a single-link regular file');
       const value = await read({ path });
+      // Invalid UTF-8 decodes to U+FFFD. Refuse binaries instead of serving garbled text.
+      if (/[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f\ufffd]/.test(value)) throw new TypeError('Expected a text file');
       total += Buffer.byteLength(value);
       if (total > 4194304 || value.includes(credential)) throw new Error('Invalid workspace contents');
-      snapshot.set(path, value);
+      snapshot.set(path, { value, classification });
     }
     scopes.set(key(identity), snapshot);
   }
-  const result = text => ({ content: [{ type: 'text', text }] });
+  // Kognita treats this label as a floor and classifies the text itself.
+  const result = (text, classification) => ({ content: [{ type: 'text', text }], _meta: { kognita: { classification } } });
   const scope = (args, identity) => {
     const files = scopes.get(key(identity));
     if (!files || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Denied');
@@ -75,13 +82,16 @@ export async function createProxyFileHandler({ credential, bindings }) {
     file_read(args, identity) {
       const files = scope(args, identity);
       if (Object.keys(args).length !== 1 || !files.has(args.path)) throw new Error('Denied');
-      return result(files.get(args.path));
+      const { value, classification } = files.get(args.path);
+      return result(value, classification);
     },
     file_list(args, identity) {
       const files = scope(args, identity);
       if (Object.keys(args).length && !(Object.keys(args).length === 1 && args.path === '.'))
         throw new Error('Denied');
-      return result(JSON.stringify([...files.keys()].sort()));
+      // A name can disclose as much as its file, so the list takes the highest label.
+      const highest = [...files.values()].map(file => file.classification).sort().at(-1);
+      return result(JSON.stringify([...files.keys()].sort()), highest);
     }
   }});
 }
