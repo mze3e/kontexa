@@ -203,3 +203,20 @@ agent's field policy permits. Never echo the credential or HTTP headers.
 This stage supports stateless calls to explicitly named tools. Tool
 discovery, session forwarding, generic tool approval resume, native tool
 migration, routines and child delegation remain outside this dispatcher.
+
+### Isolated runtime preflight
+
+Use `kontexa doctor --isolated --gateway http://127.0.0.1:8080` in the
+agent namespace. The runtime with KognitaMcpDispatcher requires a Linux
+network namespace with only loopback and literal loopback endpoints.
+Expose only the two approved relays inside that namespace. The host must
+drop network administration privileges, close inherited sockets, isolate
+the filesystem and restrict relay destinations. The check cannot establish
+these host properties or inspect other local services. A network namespace
+alone cannot restrict which processes can access a local port.
+
+The delegated model runtime also refuses recognized provider credentials
+and backend secrets in the environment before startup and checkpoint resume.
+This check cannot discover arbitrary renamed secrets or keys on disk.
+Standalone local mode keeps its existing credential handling. The ordinary
+doctor command checks reachability without certifying deployment isolation.

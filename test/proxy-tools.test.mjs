@@ -34,3 +34,17 @@ test('MCP tools reject local registration, mismatched identity and untrusted res
   for (let i = 0; i < 4; i++) await assert.rejects(call());
   assert.equal((await call()).decisionId,'1');
 });
+
+test('connected checks reject a standing key without displaying it or calling a provider', async () => {
+  const { checkIsolation } = await import('../src/connected-preflight.js');
+  const key = 'KOGNITA_MCP_TEST_CREDENTIAL';
+  const saved = process.env[key];
+  try {
+    process.env[key] = 'fixture-value';
+    assert.throws(() => checkIsolation('http://127.0.0.1'), error =>
+      /credentials/.test(error.message) && !error.message.includes(process.env[key]));
+  } finally {
+    if (saved === undefined) delete process.env[key]; else process.env[key] = saved;
+  }
+  assert.throws(() => checkIsolation('https://example.com'), /loopback/);
+});

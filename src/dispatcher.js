@@ -127,6 +127,7 @@ export class KognitaMcpDispatcher extends ToolDispatcher {
   #allowed = new Set();
   get mode() { return 'kognita'; }
   get delegationId() { return this.#delegationId; }
+  get endpoint() { return this.#endpoint; }
   constructor(config) {
     super(config);
     rejectCredentials(config);
