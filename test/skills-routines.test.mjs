@@ -62,7 +62,7 @@ test('file-backed routine claims survive a new runner', async () => {
     registry.register({ routineId: 'timer', purpose: 'work', subject: 's', agentId: 'a', profileHash: 'p', maxSteps: 1, model: 'm', trigger: { type: 'schedule', intervalMs: 1000 } });
     const dispatcher = new GovernedToolDispatcher({ proxyUrl: `http://127.0.0.1:${server.address().port}` });
     let runs = 0;
-    const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:1 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher }); runtime.run = async () => { runs++; }; const config = { registry, dispatcher, dedupFilePath: join(dir, 'claims.json'), runtime };
+    const runtime = new GovernedRuntime({ manifest:{ agentId:'a', useCase:'work', authorityLevel:'Draft', stepCap:1 }, gateway:new KognitaGatewayClient({ gatewayUrl:`http://127.0.0.1:${server.address().port}` }), dispatcher }); runtime.run = async () => { runs++; }; const config = { now: () => Date.parse(input.scheduledAt), registry, dispatcher, dedupFilePath: join(dir, 'claims.json'), runtime };
     const input = { routineId: 'timer', scheduledAt: new Date().toISOString(), workloadToken: 'credential' };
     assert.equal((await new RoutineRunner(config).fire(input)).status, 'fired');
     assert.equal((await new RoutineRunner(config).fire(input)).status, 'blocked');
