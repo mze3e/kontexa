@@ -212,6 +212,7 @@ is never sent again. Reconcile it in Kognita first.
 This stage supports stateless calls to explicitly named tools. Tool
 discovery, session forwarding, native tool migration, routines and child
 delegation remain outside this dispatcher.
+RoutineRunner and DelegationRunner refuse to be created with it.
 
 ### Isolated runtime preflight
 

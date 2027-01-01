@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { checkApprovals, checkStores, keepApprovals, decide, freeze, localToken, required, sameMode, scrub, subset, token } from './step5-common.js';
+import { checkApprovals, checkStores, keepApprovals, decide, freeze, localToken, required, sameMode, scrub, strings, subset, token } from './step5-common.js';
 import { FileCheckpointStore, approvalCloser } from './checkpoints.js';
 import { rejectCredentials } from './common.js';
 import { argumentsHash } from './dispatcher.js';
@@ -13,13 +13,21 @@ export class RoutineRegistry {
     if (t.type === 'schedule' && (!Number.isSafeInteger(t.intervalMs) || t.intervalMs < 1)) throw new TypeError('Invalid schedule');
     if (t.type === 'event') { if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(t.eventName ?? '') || !t.schema || typeof t.schema !== 'object' || Array.isArray(t.schema)) throw new TypeError('Invalid event trigger'); for (const type of Object.values(t.schema)) if (!['string','number','boolean'].includes(type)) throw new TypeError('Invalid event schema'); }
     if (routine.skill) { required(routine.skill.name, 'skill name'); required(routine.skill.version, 'skill version'); if (!/^[a-f0-9]{64}$/.test(routine.skill.sha256 ?? '')) throw new TypeError('Invalid skill hash'); }
+    if (routine.allowedTools !== undefined) strings(routine.allowedTools, 'allowed tools');
+    if (routine.tools !== undefined) {
+      if (!Array.isArray(routine.tools)) throw new TypeError('Invalid tools');
+      strings(routine.tools.map(tool => tool?.type === 'function' ? tool.function?.name : undefined), 'tools');
+      if (routine.allowedTools) subset(routine.tools.map(tool => tool.function.name), routine.allowedTools, 'tools');
+    }
     if (this.#items.has(routine.routineId)) throw new Error('Duplicate routine'); const item = freeze(structuredClone(routine)); this.#items.set(item.routineId,item); return item;
   }
   resolve(id) { const item = this.#items.get(id); if (!item) throw new Error('Routine not found'); return item; }
 }
 function routineDefinition(routine) {
-  return { routineId: routine.routineId, purpose: routine.purpose, subject: routine.subject, agentId: routine.agentId, useCase: routine.useCase ?? routine.purpose, model: routine.model ?? '', messages: routine.messages ?? [], scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], maxSteps: routine.maxSteps, profileHash: routine.profileHash, skill: routine.skill ?? null, trigger: routine.trigger };
+  return { routineId: routine.routineId, purpose: routine.purpose, subject: routine.subject, agentId: routine.agentId, useCase: routine.useCase ?? routine.purpose, model: routine.model ?? '', messages: routine.messages ?? [], scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], maxSteps: routine.maxSteps, profileHash: routine.profileHash, skill: routine.skill ?? null, trigger: routine.trigger, ...routineTools(routine) };
 }
+// What the model may be offered and call. A routine that names neither keeps the definition it was approved with.
+function routineTools(routine) { return { ...(routine.tools ? { tools: routine.tools } : {}), ...(routine.allowedTools ? { allowedTools: routine.allowedTools } : {}) }; }
 function openResult(base, refs, open, routineHash) {
   const result = { ...base, ...refs, status: 'suspended', checkpointId: open.checkpointId, approvalId: open.approvalId, decisionId: open.decisionId, evidenceId: open.evidenceId, citations: open.citations ?? [] };
   return open.toolName === 'routine.trigger' && open.toolArgs?.routineHash !== routineHash ? { ...result, status: 'blocked', reason: 'Open approval belongs to an earlier routine definition' } : result;
@@ -108,7 +116,7 @@ export class RoutineRunner {
     const base = { routineId, triggerType: t.type, triggerId: id, idempotencyKey: key };
     const runId = randomUUID(); const context = { runId, agentId: routine.agentId, useCase: routine.useCase ?? routine.purpose, actorType: 'system', systemActor: true, purpose: routine.purpose, subject: routine.subject, scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], workloadToken, tokenExpiresAt };
     const definition = routineDefinition(routine);
-    const args = { ...base, profileHash: routine.profileHash, maxSteps: routine.maxSteps, model: routine.model ?? '', messages: routine.messages ?? [], routineHash: argumentsHash(definition), ...(routine.skill ? { skill: routine.skill } : {}), ...(slot ? { slot, scheduledAt: canonicalScheduledAt } : { eventName, payload: event, payloadHash: argumentsHash(event) }) };
+    const args = { ...base, profileHash: routine.profileHash, maxSteps: routine.maxSteps, model: routine.model ?? '', messages: routine.messages ?? [], routineHash: argumentsHash(definition), ...routineTools(routine), ...(routine.skill ? { skill: routine.skill } : {}), ...(slot ? { slot, scheduledAt: canonicalScheduledAt } : { eventName, payload: event, payloadHash: argumentsHash(event) }) };
     let refs;
     try { refs = await decide(this.dispatcher, 'routine.trigger', args, context); }
     catch { return { ...base, status: 'blocked', decisionId: null, evidenceId: null, citations: [], reason: 'Trigger validation or governance failed' }; }
@@ -248,7 +256,7 @@ export class RoutineRunner {
     this.runtime.suspensionGuards.set(context.runId, suspensionGuard);
     try {
       this.#validateRoutine(routine);
-      const result = await this.runtime.run({ messages: [...structuredClone(routine.messages ?? []), ...(event ? [{ role: 'user', content: `Routine event: ${JSON.stringify(event)}` }] : [])], model: routine.model, runId: context.runId, workloadToken: context.workloadToken, purpose: routine.purpose, subject: routine.subject, profileHash: routine.profileHash, maxSteps: routine.maxSteps, scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], skill: routine.skill, ...(event ? { event } : {}) });
+      const result = await this.runtime.run({ messages: [...structuredClone(routine.messages ?? []), ...(event ? [{ role: 'user', content: `Routine event: ${JSON.stringify(event)}` }] : [])], model: routine.model, runId: context.runId, workloadToken: context.workloadToken, purpose: routine.purpose, subject: routine.subject, profileHash: routine.profileHash, maxSteps: routine.maxSteps, scopes: routine.scopes ?? [], entitlements: routine.entitlements ?? [], skill: routine.skill, ...structuredClone(routineTools(routine)), ...(event ? { event } : {}) });
       progressed = true;
       if (result?.status === 'suspended') {
         const checkpointId = result.checkpointId ?? result.checkpoint?.checkpointId;

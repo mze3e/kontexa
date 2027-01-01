@@ -1,6 +1,6 @@
 import { mountedCall, confirmedRefusal, confirmedNotStarted } from './kognos.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
+import { bearer, headerText, validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
 import { statedOutcomes, strongestOutcome, outcomeToBoundary } from './evolve.js';
 export class GovernedToolError extends Error { constructor(message, details = {}) { super(message); this.name = 'GovernedToolError'; Object.assign(this, details); } }
 function canonical(value) {
@@ -114,7 +114,7 @@ export class GovernedToolDispatcher extends ToolDispatcher {
   get mode() { return 'kognita'; }
   fork() { return new GovernedToolDispatcher({ proxyUrl: this.url, timeoutMs: this.timeoutMs }); }
   async decision({ toolName, args, hash, context, profileHash, approval }) {
-    const response = await request(`${this.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders({ ...context, workloadToken: undefined }), ...(context.workloadToken ? { Authorization: `Bearer ${context.workloadToken}` } : {}) }, body: JSON.stringify({ ...Object.fromEntries(Object.entries(context).filter(([key]) => key !== 'workloadToken')), toolName, arguments: args, argumentsHash: hash, ...(profileHash ? { profileHash } : {}), ...(approval ? { approval } : {}) }) }, this.timeoutMs);
+    const response = await request(`${this.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders({ ...context, workloadToken: undefined }), ...(context.workloadToken ? { Authorization: bearer(context.workloadToken) } : {}) }, body: JSON.stringify({ ...Object.fromEntries(Object.entries(context).filter(([key]) => key !== 'workloadToken')), toolName, arguments: args, argumentsHash: hash, ...(profileHash ? { profileHash } : {}), ...(approval ? { approval } : {}) }) }, this.timeoutMs);
     if (!response.ok) throw new Error(`Proxy returned HTTP ${response.status}`);
     return response.json();
   }
@@ -168,6 +168,8 @@ export class KognitaMcpDispatcher extends ToolDispatcher {
       'content-type': 'application/json', 'x-kognita-governance': 'required' };
     if (Object.values(headers).some(v => typeof v !== 'string' || !v.trim() || /[\r\n]/.test(v)))
       throw new GovernedToolError('Incomplete MCP identity');
+    bearer(context.workloadToken);
+    for (const [name, value] of Object.entries(headers)) if (name !== 'agent_credential') headerText(value, name);
     rejectCredentials(args);
     const id = randomUUID();
     const body = JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', id, params: { name: toolName, arguments: args } });

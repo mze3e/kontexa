@@ -29,3 +29,9 @@ export const pending: Promise<DurableCheckpoint[]> = store.listPending({}, expir
 
 // The routine result carries the retry flag the runner returns.
 export const retryable: boolean | undefined = routine.retryable;
+
+// The two checkpoint helpers the package exports.
+import { approvalCloser, withSpentSteps } from '../../src/index.js';
+const closer = approvalCloser(store, 'id', {});
+export const closed: Promise<boolean> = closer().then(() => closer.isClosed());
+export const spent: DurableCheckpoint | null = withSpentSteps(null as DurableCheckpoint | null, null);

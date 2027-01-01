@@ -25,20 +25,33 @@ export function readKey(name, env) {
   if (!name) return undefined;
   const key = env[name];
   // The name is left out, in case someone gave the key itself as the name.
-  if (typeof key !== 'string' || !key.trim() || /[\r\n]/.test(key)) throw new Error('The environment variable named for this key is not set');
+  if (typeof key !== 'string' || !key.trim() || !/^[\x21-\x7e]+$/.test(key.trim())) throw new Error('The environment variable named for this key is not set');
   return key.trim();
 }
+// A header carries Latin-1 text and drops outer spaces, so any other value could name someone else or fail after a
+// decision. The value itself is never put in the message.
+export function headerText(value, name) {
+  if (typeof value !== 'string' || !value || value !== value.trim() || /[^\x20-\x7e\xa0-\xff]/.test(value)) throw new TypeError(`Invalid ${name}: use Latin-1 text without control characters or outer spaces`);
+  return value;
+}
+// fetch repeats a refused header value in its error, so a credential is checked before it is used as one.
+export function bearer(value) {
+  if (typeof value !== 'string' || !/^[\x21-\x7e]+$/.test(value)) throw new TypeError('Invalid workload token');
+  return `Bearer ${value}`;
+}
+// The same JSON value in ASCII.
+function jsonHeader(value) { return JSON.stringify(value).replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`); }
 export function contextHeaders(context = {}) {
   const headers = {};
   for (const [key, header] of Object.entries({ runId: 'X-Kognita-Run-Id', agentId: 'X-Kognita-Agent-Id', sessionId: 'X-Kognita-Session-Id', useCase: 'X-Kognita-Use-Case', workloadToken: 'X-Kognita-Workload-Token', purpose: 'X-Kognita-Purpose', subject: 'X-Kognita-Subject', location: 'X-Kognita-Location', principalId: 'X-Kognita-Principal-Id' })) {
     if (context[key] !== undefined) {
-      if (typeof context[key] !== 'string' || !context[key] || /[\r\n]/.test(context[key])) throw new TypeError(`Invalid ${key}`);
-      headers[header] = context[key];
+      if (key === 'workloadToken') bearer(context[key]);
+      headers[header] = headerText(context[key], key);
     }
   }
-  for (const key of ['lineage', 'scopes', 'entitlements', 'permissions']) if (context[key] !== undefined) headers[`X-Kognita-${key[0].toUpperCase()}${key.slice(1)}`] = JSON.stringify(context[key]);
-  if (context.skill !== undefined) headers['X-Kognita-Skill'] = JSON.stringify({ name: context.skill.name, version: context.skill.version, sha256: context.skill.sha256, decisionId: context.skill.decisionId, evidenceId: context.skill.evidenceId });
-  if (context.lineage?.rootRunId) headers['X-Kognita-Root-Run-Id'] = context.lineage.rootRunId;
+  for (const key of ['lineage', 'scopes', 'entitlements', 'permissions']) if (context[key] !== undefined) headers[`X-Kognita-${key[0].toUpperCase()}${key.slice(1)}`] = jsonHeader(context[key]);
+  if (context.skill !== undefined) headers['X-Kognita-Skill'] = jsonHeader({ name: context.skill.name, version: context.skill.version, sha256: context.skill.sha256, decisionId: context.skill.decisionId, evidenceId: context.skill.evidenceId });
+  if (context.lineage?.rootRunId) headers['X-Kognita-Root-Run-Id'] = headerText(context.lineage.rootRunId, 'rootRunId');
   return headers;
 }
 export function references(data) {
@@ -60,3 +73,5 @@ export async function request(url, options, timeoutMs) {
 export function redactBearer(value) {
   return value.replace(/\bBearer\s+([A-Za-z0-9._~+\/-]{8,})={0,2}/gi, (match, token) => /^responsibilities$/i.test(token) || (token.length < 12 && /^[A-Z]?[a-z]+$/.test(token)) ? match : 'Bearer [redacted]');
 }
+// Direction marks and invisible characters can make a person approve something other than what will run.
+export function visible(value) { return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`); }

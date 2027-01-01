@@ -1,4 +1,4 @@
-import { validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
+import { bearer, headerText, validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
 import { statedOutcomes, strongestOutcome } from './evolve.js';
 // Where model calls go. mode is 'kognita' or 'local', and the runtime refuses to mix them.
 export class ModelClient { get mode() { throw new TypeError('A model connection must state its mode'); } }
@@ -59,6 +59,7 @@ export class KognitaGatewayClient extends ModelClient {
       } : contextHeaders(context);
       if (this.#delegationId && Object.values(headers).some(value =>
         typeof value !== 'string' || !value.trim() || /[\r\n]/.test(value))) throw new Error('Incomplete delegated model identity');
+      if (this.#delegationId) { bearer(context.workloadToken); for (const [name, value] of Object.entries(headers)) if (name !== 'agent_credential') headerText(value, name); }
       const response = await request(`${this.url}/v1/chat/completions`, { method: 'POST',
         headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }, this.timeoutMs);
       if (this.delegated && response.status === 403 && response.headers.get('x-kognita-governance') === 'required') {

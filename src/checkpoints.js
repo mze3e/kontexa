@@ -37,6 +37,14 @@ export function approvalCloser(store, checkpointId, resolution) {
   close.isClosed = () => closed; close.handoffFailed = () => handoffFailed;
   return close;
 }
+// A restarted container often gives a new process the number of the one that crashed. The start time tells them apart.
+// Where the system does not report one, only the process number is compared.
+async function startedAt(pid) {
+  try {
+    const [boot, stat] = await Promise.all([readFile('/proc/sys/kernel/random/boot_id', 'utf8'), readFile(`/proc/${pid}/stat`, 'utf8')]);
+    return `${boot.trim()}:${stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]}`;
+  } catch { return null; }
+}
 export class InMemoryCheckpointStore {
   constructor() { this.items = Object.create(null); }
   async save(checkpoint) { if (!checkpoint?.checkpointId || this.items[checkpoint.checkpointId]) throw new Error('Invalid or duplicate checkpoint'); this.items[checkpoint.checkpointId] = copy(checkpoint); return copy(checkpoint); }
@@ -63,7 +71,9 @@ export class FileCheckpointStore {
     const lock = `${this.path}.lock`;
     let acquired = false;
     const nonce = randomUUID();
-    for (let i = 0; i < 500; i++) { try { await mkdir(lock); await writeFile(`${lock}/owner.json`, JSON.stringify({ pid: process.pid, nonce, timestamp: Date.now() }), { flag: 'wx', mode: 0o600 }); const current = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); if (current.nonce !== nonce) continue; acquired = true; break; } catch (error) { if (error.code !== 'EEXIST') throw error; try { const info = await stat(lock); if (Date.now() - info.mtimeMs > this.staleLockMs) { const owner = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); let alive = false; if (Number.isInteger(owner.pid)) { try { process.kill(owner.pid, 0); alive = true; } catch (e) { if (e.code !== 'ESRCH') alive = true; } } if (!alive) { const stale = `${lock}.stale.${randomUUID()}`; try { const latestInfo = await stat(lock); const latest = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); if (latestInfo.ino !== info.ino || latestInfo.mtimeMs !== info.mtimeMs || latest.nonce !== owner.nonce || latest.pid !== owner.pid || Date.now() - latestInfo.mtimeMs <= this.staleLockMs) continue; await rename(lock, stale); const moved = JSON.parse(await readFile(`${stale}/owner.json`, 'utf8').catch(() => '{}')); if (moved.nonce !== owner.nonce) { try { await rename(stale, lock); } catch {} } else await rm(stale, { recursive: true, force: true }); } catch (e) { if (!['ENOENT', 'EEXIST'].includes(e.code)) throw e; } } } } catch (e) { if (e.code !== 'ENOENT') throw e; } await new Promise(resolve => setTimeout(resolve, 10)); } }
+    // Read first, so the lock is not left without an owner while this waits.
+    const started = await startedAt(process.pid);
+    for (let i = 0; i < 500; i++) { try { await mkdir(lock); await writeFile(`${lock}/owner.json`, JSON.stringify({ pid: process.pid, started, nonce, timestamp: Date.now() }), { flag: 'wx', mode: 0o600 }); const current = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); if (current.nonce !== nonce) continue; acquired = true; break; } catch (error) { /* ENOENT: another process cleared this lock before its owner was written. */ if (!['EEXIST', 'ENOENT'].includes(error.code)) throw error; try { const info = await stat(lock); if (Date.now() - info.mtimeMs > this.staleLockMs) { const owner = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); let alive = false; if (Number.isInteger(owner.pid)) { try { process.kill(owner.pid, 0); alive = true; } catch (e) { if (e.code !== 'ESRCH') alive = true; } if (alive && owner.started && await startedAt(owner.pid) !== owner.started) alive = false; } if (!alive) { const stale = `${lock}.stale.${randomUUID()}`; try { const latestInfo = await stat(lock); const latest = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8').catch(() => '{}')); if (latestInfo.ino !== info.ino || latestInfo.mtimeMs !== info.mtimeMs || latest.nonce !== owner.nonce || latest.pid !== owner.pid || Date.now() - latestInfo.mtimeMs <= this.staleLockMs) continue; await rename(lock, stale); const moved = JSON.parse(await readFile(`${stale}/owner.json`, 'utf8').catch(() => '{}')); if (moved.nonce !== owner.nonce) { try { await rename(stale, lock); } catch {} } else await rm(stale, { recursive: true, force: true }); } catch (e) { if (!['ENOENT', 'EEXIST'].includes(e.code)) throw e; } } } } catch (e) { if (e.code !== 'ENOENT') throw e; } await new Promise(resolve => setTimeout(resolve, 10)); } }
     if (!acquired) throw new Error('Checkpoint store lock unavailable');
     let temp;
     try {
