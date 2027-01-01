@@ -60,6 +60,7 @@ test('a held model step retries through the gateway without a tool dispatch or n
   const server = createServer((req, res) => {
     assert.equal(req.url, '/v1/chat/completions');
     assert.equal(req.headers.run_id, 'run');
+    if (calls > 0) assert.equal(Object.values(store.items).filter(item => item.status === 'resuming').length, 1);
     const held = ++calls < 3;
     const outcome = held ? 'HUMAN_APPROVAL' : 'ALLOW';
     res.setHeader('x-kognita-governance', 'required');
@@ -84,10 +85,36 @@ test('a held model step retries through the gateway without a tool dispatch or n
   const id = result.checkpoint.checkpointId;
   assert.ok(!JSON.stringify(await store.get(id)).includes(options.workloadToken));
   await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof'));
+  const original = store.items[id].resumePayload.state.model;
+  store.items[id].resumePayload.state.model = 'changed';
+  await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof', options), /Invalid model checkpoint/);
+  assert.equal(calls, 1);
+  store.items[id].resumePayload.state.model = original;
   const retry = await runtime.resumeFromCheckpoint(id, 'proof', options);
   assert.equal(retry.status, 'suspended');
   await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof', options));
   const done = await runtime.resumeFromCheckpoint(retry.checkpoint.checkpointId, 'proof', options);
   assert.equal(done.message.content, 'released');
   assert.equal(calls, 3);
+});
+
+test('malformed approvals and conflicting outcomes never create a hold', async t => {
+  const { ModelHold } = await import('../src/gateway.js');
+  let packet;
+  const server = createServer((req, res) => {
+    res.setHeader('x-kognita-governance','required');
+    res.writeHead(403);
+    res.end(JSON.stringify(packet));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const client = new KognitaGatewayClient({ gatewayUrl:'http://127.0.0.1:' + server.address().port, delegationId:'grant' });
+  for (const [approvalId, outcome] of [['0','HUMAN_APPROVAL'], ['01','HUMAN_APPROVAL'], [3,'HUMAN_APPROVAL'],
+      ['12','DENY'], ['12','HUMAN_APPROVAL']]) {
+    packet = { outcome, governance: { outcome:'HUMAN_APPROVAL', approvalId, decisionId:'2', evidenceId:'3', citations:['policy'], expiresAt:new Date(Date.now()+60000).toISOString() }};
+    await assert.rejects(client.complete({model:'m',messages:[]}, {
+      agentId:'agent',principalId:'alice',purpose:'research',workloadToken:'token',runId:'run'
+    }), err => (err instanceof ModelHold) === (approvalId === '12' && outcome === 'HUMAN_APPROVAL'));
+  }
 });
