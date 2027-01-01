@@ -1,8 +1,9 @@
+import { checkCredentials, checkIsolation } from './connected-preflight.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, ToolDispatcher, KognitaMcpDispatcher } from './dispatcher.js';
-import { mountedCall } from './kognos.js';
+import { mountedCall, checkMountedIdentity } from './kognos.js';
 import { ModelClient, ModelHold, KognitaGatewayClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
@@ -27,11 +28,14 @@ export class GovernedRuntime {
     validateManifest(config?.manifest);
     if (!(config.gateway instanceof ModelClient) || !(config.dispatcher instanceof ToolDispatcher)) throw new TypeError('Model and tool connections are required');
     const mode = config.dispatcher.mode;
+    checkMountedIdentity(config.dispatcher, config.gateway instanceof KognitaGatewayClient ? config.gateway : null);
     if (config.dispatcher instanceof KognitaMcpDispatcher && (!(config.gateway instanceof KognitaGatewayClient) || !config.gateway.matchesDelegation(config.dispatcher.delegationId))) throw new TypeError("MCP and model delegation must match");
     if (config.gateway.mode !== mode || !['kognita', 'local'].includes(mode)) throw new TypeError('Model and tool calls must both go through Kognita, or neither');
     const approvals = config.approvalAdapter ?? (mode === 'local' ? config.dispatcher.approvals : new GatewayApprovalAdapter(config.gateway));
     checkApprovals(mode, config.dispatcher.approvals, approvals);
     checkStores(mode, config.checkpointStore, approvals);
+    if (config.gateway instanceof KognitaGatewayClient && config.gateway.delegated) checkCredentials();
+    if (config.dispatcher instanceof KognitaMcpDispatcher) checkIsolation(config.gateway.url, config.dispatcher.endpoint);
     // Fixed here, so a run cannot move from Kognita to a direct connection.
     for (const [key, value] of Object.entries({ mode, gateway: config.gateway, dispatcher: config.dispatcher })) Object.defineProperty(this, key, { value, enumerable: true });
     let adapter = approvals;
@@ -47,6 +51,9 @@ export class GovernedRuntime {
   getActiveRunHandle(runId) { const handle = activeRuns.get(this).get(runId); return handle && usable(handle) ? handle : undefined; }
   emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const skill = this.activeSkills?.get(fields.runId); const pin = skill ? { name: skill.name, version: skill.version, sha256: skill.sha256, decisionId: skill.decisionId, evidenceId: skill.evidenceId, citations: skill.citations } : undefined; const event = createEvent(type, scrub({ ...(this.mode === 'local' ? localFields(fields) : fields), ...(lineage ? { lineage: this.mode === 'local' ? localLineage(lineage) : lineage } : {}), ...(pin ? { skill: this.mode === 'local' ? localFields(pin) : pin } : {}), ...(this.mode === 'local' || type === 'RUN_STARTED' ? { mode: this.mode } : {}) }, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
   async run(input = {}) {
+    checkMountedIdentity(this.dispatcher, this.gateway instanceof KognitaGatewayClient ? this.gateway : null);
+    if (this.gateway instanceof KognitaGatewayClient && this.gateway.delegated) checkCredentials();
+    if (this.dispatcher instanceof KognitaMcpDispatcher) checkIsolation(this.gateway.url, this.dispatcher.endpoint);
     const safe = input && typeof input === 'object' ? { messages: input.messages, model: input.model, tools: input.tools, sessionId: input.sessionId, runId: input.runId, workloadToken: input.workloadToken, purpose: input.purpose, subject: input.subject, location: input.location, principalId: input.principalId, lineage: input.lineage, allowedTools: input.allowedTools, maxSteps: input.maxSteps, skill: input.skill, scopes: input.scopes, entitlements: input.entitlements, permissions: input.permissions, profileHash: input.profileHash, sandboxProfile: input.sandboxProfile, decisionId: input.decisionId, evidenceId: input.evidenceId, delegationDepth: input.delegationDepth, rootRunId: input.rootRunId } : {};
     if (safe.runId === undefined && this.gateway instanceof KognitaGatewayClient && this.gateway.delegated) {
       safe.runId = await this.gateway.openRun({ agentId: this.manifest.agentId, principalId: safe.principalId,
@@ -195,6 +202,9 @@ export class GovernedRuntime {
     }
   }
   async resumeFromCheckpoint(checkpointId, approvalTokenOrVerification, options = {}) {
+    checkMountedIdentity(this.dispatcher, this.gateway instanceof KognitaGatewayClient ? this.gateway : null);
+    if (this.gateway instanceof KognitaGatewayClient && this.gateway.delegated) checkCredentials();
+    if (this.dispatcher instanceof KognitaMcpDispatcher) checkIsolation(this.gateway.url, this.dispatcher.endpoint);
     if (!this.checkpointStore) throw new Error('Checkpoint store is required');
     options = { ...options, workloadToken: localToken(this.mode, options.workloadToken) };
     const record = await this.checkpointStore.get(checkpointId);

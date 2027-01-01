@@ -25,6 +25,7 @@ export declare class KognitaMcpDispatcher extends ToolDispatcher {
   constructor(config: { proxyUrl: string; delegationId: string; tools: string[]; timeoutMs?: number });
   readonly mode: 'kognita';
   readonly delegationId: string;
+  readonly endpoint: string;
   fork(): never;
   decision(request: DecisionRequest): Promise<never>;
 }

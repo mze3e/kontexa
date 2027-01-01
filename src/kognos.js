@@ -144,6 +144,13 @@ export const confirmedRefusal = error => refusals.has(error);
 const notStarted = new WeakSet();
 export const confirmedNotStarted = error => notStarted.has(error);
 const mounted = new WeakMap();
+export function checkMountedIdentity(dispatcher, gateway) {
+  for (const { handler } of dispatcher.handlers.values()) {
+    const mount = mounted.get(handler);
+    if (mount && !gateway?.matchesDelegation(mount.delegationId))
+      throw new TypeError('Vault and model delegation must match');
+  }
+}
 export function mountedCall(handler, name) {
   const entry = mounted.get(handler);
   return entry?.name === name ? entry.invoke : undefined;
@@ -176,7 +183,7 @@ export class KognosClient {
     for (const name of this.tools) if (this.dispatcher.handlers.has(name)) throw new Error('Duplicate tool registration');
     for (const name of this.tools) {
       const invoke = (args, context) => this.#invoke(name, args, context);
-      if (this.#delegationId) mounted.set(invoke, { name, invoke });
+      if (this.#delegationId) mounted.set(invoke, { name, invoke, delegationId: this.#delegationId });
       this.dispatcher.register(name, invoke, this.profileHash, (args, context) => {
       if (!context?.agentId || !context?.runId || (typeof context?.workloadToken !== 'string' || !context.workloadToken.trim()) || typeof context.purpose !== 'string' || !context.purpose.trim()) throw new Error('Run identity, workload credential and purpose are required');
       validateArgs(name, args, context, this.profile.maxFileBytes);
