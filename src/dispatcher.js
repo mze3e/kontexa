@@ -1,5 +1,5 @@
 import { mountedCall, confirmedRefusal, confirmedNotStarted } from './kognos.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
 import { statedOutcomes, strongestOutcome, outcomeToBoundary } from './evolve.js';
 export class GovernedToolError extends Error { constructor(message, details = {}) { super(message); this.name = 'GovernedToolError'; Object.assign(this, details); } }
@@ -117,5 +117,58 @@ export class GovernedToolDispatcher extends ToolDispatcher {
     const response = await request(`${this.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders({ ...context, workloadToken: undefined }), ...(context.workloadToken ? { Authorization: `Bearer ${context.workloadToken}` } : {}) }, body: JSON.stringify({ ...Object.fromEntries(Object.entries(context).filter(([key]) => key !== 'workloadToken')), toolName, arguments: args, argumentsHash: hash, ...(profileHash ? { profileHash } : {}), ...(approval ? { approval } : {}) }) }, this.timeoutMs);
     if (!response.ok) throw new Error(`Proxy returned HTTP ${response.status}`);
     return response.json();
+  }
+}
+
+// Explicit allowlist. No local handlers and no decision-then-execute fallback.
+export class KognitaMcpDispatcher extends ToolDispatcher {
+  #delegationId;
+  #endpoint;
+  #allowed = new Set();
+  get mode() { return 'kognita'; }
+  get delegationId() { return this.#delegationId; }
+  constructor(config) {
+    super(config);
+    rejectCredentials(config);
+    const url = new URL(validateUrl(config.proxyUrl));
+    if (url.pathname !== '/mcp' || (url.protocol !== 'https:' &&
+        !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) throw new TypeError('Invalid MCP proxy endpoint');
+    if (!Array.isArray(config.tools) || !config.tools.length || typeof config.delegationId !== 'string' ||
+        !config.delegationId.trim() || /[\r\n]/.test(config.delegationId)) throw new TypeError('Invalid delegated MCP configuration');
+    this.#endpoint = url.href;
+    this.#delegationId = config.delegationId;
+    for (const name of config.tools) {
+      if (!/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)?$/.test(name) || typeof name !== 'string') throw new TypeError('Invalid proxy tool');
+      this.#allowed.add(name);
+      const profile = argumentsHash([this.#endpoint, this.#delegationId, name]);
+      super.register(name, () => { throw new Error('Proxy dispatch required'); }, profile, undefined, undefined, { bindingType: 'remote' });
+    }
+  }
+  fork() { throw new GovernedToolError("Nested proxy delegation unavailable"); }
+  async decision() { throw new GovernedToolError("Separate decision calls unavailable"); }
+  register() { throw new Error('Local handlers cannot join the MCP dispatcher'); }
+  async dispatch({ toolName, args, context, beforeHandler, onDecision }) {
+    const entry = this.handlers.get(toolName);
+    if (!this.#allowed.has(toolName) || !entry || entry.profileHash !== argumentsHash([this.#endpoint, this.#delegationId, toolName]))
+      throw new GovernedToolError('Tool not registered');
+    const headers = { agent_name: context.agentId, principal: context.principalId, purpose: context.purpose,
+      run_id: context.runId, delegation_id: this.#delegationId, agent_credential: context.workloadToken,
+      'content-type': 'application/json', 'x-kognita-governance': 'required' };
+    if (Object.values(headers).some(v => typeof v !== 'string' || !v.trim() || /[\r\n]/.test(v)))
+      throw new GovernedToolError('Incomplete MCP identity');
+    rejectCredentials(args);
+    const id = randomUUID();
+    const body = JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', id, params: { name: toolName, arguments: args } });
+    if (beforeHandler) await beforeHandler();
+    try {
+      const response = await request(this.#endpoint, { method: 'POST', headers, body }, this.timeoutMs);
+      const data = await response.json();
+      if (response.status !== 200 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'error') ||
+          data.result?.isError || data.result?._meta?.governance?.outcome !== 'ALLOW') throw new Error();
+      const refs = references(data.result._meta.governance);
+      const decision = { ...refs, outcome: 'ALLOW', evolveBoundary: outcomeToBoundary('ALLOW') };
+      onDecision?.(decision);
+      return { ...decision, status: 'executed', result: data.result };
+    } catch { throw new GovernedToolError('MCP execution withheld or uncertain. Reconcile before retrying.'); }
   }
 }

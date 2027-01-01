@@ -1,7 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
-import { argumentsHash, ToolDispatcher } from './dispatcher.js';
+import { argumentsHash, ToolDispatcher, KognitaMcpDispatcher } from './dispatcher.js';
 import { mountedCall } from './kognos.js';
 import { ModelClient, ModelHold, KognitaGatewayClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
@@ -27,6 +27,7 @@ export class GovernedRuntime {
     validateManifest(config?.manifest);
     if (!(config.gateway instanceof ModelClient) || !(config.dispatcher instanceof ToolDispatcher)) throw new TypeError('Model and tool connections are required');
     const mode = config.dispatcher.mode;
+    if (config.dispatcher instanceof KognitaMcpDispatcher && (!(config.gateway instanceof KognitaGatewayClient) || !config.gateway.matchesDelegation(config.dispatcher.delegationId))) throw new TypeError("MCP and model delegation must match");
     if (config.gateway.mode !== mode || !['kognita', 'local'].includes(mode)) throw new TypeError('Model and tool calls must both go through Kognita, or neither');
     const approvals = config.approvalAdapter ?? (mode === 'local' ? config.dispatcher.approvals : new GatewayApprovalAdapter(config.gateway));
     checkApprovals(mode, config.dispatcher.approvals, approvals);

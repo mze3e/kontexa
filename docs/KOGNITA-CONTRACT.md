@@ -184,3 +184,22 @@ delegation to one budget across retries. Explicit IDs still undergo
 server validation. The paired gateway sets 32 calls and one hour per
 delegation. Use a new authorized delegation for a new budget. A refused
 open stops execution before the model call. Use HTTPS outside loopback.
+
+### Authenticated MCP tool calls
+
+A host can select `KognitaMcpDispatcher({proxyUrl, delegationId, tools})`
+with the same delegation as its model client. Use the exact /mcp URL
+and a fixed array of permitted tool names. Each dispatch sends one call
+through Kognita. No local handler executes. A missing attestation or failed
+reply stops the run. Reconcile uncertain effects before trying again.
+
+Run `createProxyToolHandler({credential, tools})` in a separate process
+reachable only from the proxy. Supply a separate randomly generated
+32-byte credential encoded as lowercase hex to that process and Kognita
+only. Use TLS outside loopback. Tool code must scope access to the verified
+identity supplied as the second argument. Return MCP content that the
+agent's field policy permits. Never echo the credential or HTTP headers.
+
+This stage supports stateless calls to explicitly named tools. Tool
+discovery, session forwarding, generic tool approval resume, native tool
+migration, routines and child delegation remain outside this dispatcher.
