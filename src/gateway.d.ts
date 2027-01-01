@@ -12,7 +12,7 @@ export declare abstract class ModelClient {
 }
 export declare class KognitaGatewayClient extends ModelClient {
   readonly mode: 'kognita';
-  constructor(config: { gatewayUrl: string; timeoutMs?: number });
+  constructor(config: { gatewayUrl: string; delegationId?: string; timeoutMs?: number });
   url: string; timeoutMs: number;
   complete(body: { model: string; messages: ModelMessage[]; [key: string]: unknown }, context?: RunContext): Promise<Completion>;
   approvalRequest(approvalId: string | number, action: 'verify' | 'decision', body: unknown, context?: RunContext): Promise<Record<string, unknown>>;

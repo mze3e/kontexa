@@ -1,6 +1,6 @@
 # How Kontexa and Kognita talk: proposal
 
-Status: agreed in outline. Step 0 is built: Kontexa runs alone or with Kognita, never a mix. The connection to Kognita described here is not built.
+The original contract below describes the released packages. See the implementation notes at the end for the mounted tool path and the opt-in delegated model client.
 
 ## What is broken
 
@@ -166,6 +166,14 @@ tool after checking the server-side decision. A new hold transfers the
 continuation to a successor checkpoint. Reconcile an unknown write with
 the operator before retrying.
 
-This path does not implement the model gateway contract above. A connected
-model still requires compatible identity headers and governance references
-on every model response. The integration fixture scripts the model only.
+### Delegated model calls
+
+Configure `KognitaGatewayClient` with `gatewayUrl` and a trusted
+`delegationId`. Supply the existing Kognita run ID, agent ID, principal ID,
+purpose and workload token in the run context. Scope the delegation to the
+model. The client requires a gateway acknowledgement and a governed ALLOW
+with decision ID, evidence ID and citations. It refuses missing identity,
+old gateways without acknowledgement and all non-ALLOW outcomes.
+
+The model provider is simulated in the paired HTTP test. Opening a run,
+general proxy tools and model approval resumption remain separate work.
