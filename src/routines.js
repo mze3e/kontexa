@@ -171,11 +171,11 @@ export class RoutineRunner {
     if (!record || ['pending', 'approved', 'resuming'].includes(record.status)) return record;
     return listed.find(item => item.runId === record.runId) ?? null;
   }
-  async #markToolRan(key, nonce) {
+  async #markToolRan(key, nonce, value = true) {
     if (!this.dedupStore) return;
-    await this.dedupStore.locked(store => { const current = store.items[key]; if (current && ['claimed', 'suspended'].includes(current.state) && current.nonce === nonce) store.items[key] = { ...current, toolRan: true }; }, true);
+    await this.dedupStore.locked(store => { const current = store.items[key]; if (current && ['claimed', 'suspended'].includes(current.state) && current.nonce === nonce) store.items[key] = { ...current, toolRan: value }; }, true);
     const saved = await this.dedupStore.locked(store => store.items[key] ?? null);
-    if (saved?.toolRan !== true || saved.nonce !== nonce) throw new Error('Routine tool marker was not saved');
+    if (saved?.toolRan !== value || saved.nonce !== nonce) throw new Error('Routine tool marker was not saved');
   }
   async #claimAndFire(input) {
     const { routine, base, context, args, event, refs, slotStart, scheduledAt } = input; const key = base.idempotencyKey;
@@ -212,6 +212,22 @@ export class RoutineRunner {
     const heartbeat = this.dedupStore ? setInterval(() => { this.dedupStore.locked(store => { const current = store.items[base.idempotencyKey]; if (current?.state === 'claimed' && current.nonce === nonce) store.items[base.idempotencyKey] = { ...current, claimedAt: new Date().toISOString() }; }, true).catch(() => {}); }, 10000) : null;
     this.runtime.toolGuards ??= new Map();
     const toolGuard = async () => { await approval?.(); await this.#markToolRan(base.idempotencyKey, nonce); toolRan = true; };
+    let firstWrite = false;
+    toolGuard.reserveMounted = async () => {
+      firstWrite = !toolRan;
+      if (firstWrite && approval) {
+        if (!approval.reserveMounted) { await toolGuard(); firstWrite = false; return; }
+        await approval.reserveMounted(true);
+      }
+      await this.#markToolRan(base.idempotencyKey, nonce);
+      toolRan = true;
+    };
+    toolGuard.releaseMounted = async () => {
+      if (!firstWrite) return;
+      await this.#markToolRan(base.idempotencyKey, nonce, false);
+      if (approval) await approval.reserveMounted(false);
+      toolRan = false;
+    };
     this.runtime.toolGuards.set(context.runId, toolGuard);
     const shared = this.runtime.checkpointStore === this.checkpointStore;
     this.runtime.suspensionGuards ??= new Map();
@@ -281,6 +297,8 @@ export class RoutineRunner {
     const { routineId, triggerType, triggerId, idempotencyKey } = record.toolArgs;
     // As for skills and delegations, the approval closes before the first tool or nested approval.
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: record.decisionId, evidenceId: record.evidenceId });
+    if (this.checkpointStore.reserveMounted)
+      close.reserveMounted = reserved => this.checkpointStore.reserveMounted(checkpointId, reserved);
     let executionSettled = false;
     try {
     const prior = await this.#firings.get(idempotencyKey);

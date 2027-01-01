@@ -1,3 +1,4 @@
+import { mountedCall, confirmedRefusal, confirmedNotStarted } from './kognos.js';
 import { createHash } from 'node:crypto';
 import { validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
 import { statedOutcomes, strongestOutcome, outcomeToBoundary } from './evolve.js';
@@ -22,7 +23,7 @@ export class ToolDispatcher {
     this.handlers = new Map();
   }
   register(name, handler, profileHash, validate, normalize, binding = {}) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); if (this.handlers.has(name)) throw new Error('Duplicate tool registration'); this.handlers.set(name, { handler, profileHash, validate, normalize, requiredPermissions: binding.requiredPermissions ?? handler.requiredPermissions, requiredScopes: binding.requiredScopes ?? handler.requiredScopes, ...binding }); }
-  async dispatch({ toolName, args, context, approval, onDecision, beforeHandler }) {
+  async dispatch({ toolName, args, context, approval, onDecision, beforeHandler, onNotStarted, onRefusal }) {
     if (typeof toolName !== 'string' || !toolName || !context?.agentId || !context?.runId) throw new GovernedToolError('Tool and run identity are required');
     const keys = ['runId', 'sessionId', 'agentId', 'useCase', 'workloadToken', 'purpose', 'subject', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions', 'skill', 'profileHash'];
     const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
@@ -33,6 +34,55 @@ export class ToolDispatcher {
     let hash;
     try { args = structuredClone(args); hash = argumentsHash(args); freeze(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { validationFailed: true }); }
     const profileHash = this.handlers.get(toolName)?.profileHash;
+    const invoke = mountedCall(this.handlers.get(toolName)?.handler, toolName);
+    if (invoke) {
+      if (this.mode !== 'kognita') throw new GovernedToolError('Invalid mounted call');
+      // Claim mutating work before sending it. Reads can wait for release.
+      const mutating = toolName === 'propose' || toolName === 'apply_proposal';
+      if (beforeHandler && mutating) await beforeHandler();
+      const metadata = freeze({ argumentsHash: hash, ...(approval ? {
+        approvalId: normalizeApprovalId(approval.approvalId), idempotencyKey: approval.idempotencyKey,
+        decisionId: approval.decisionId, evidenceId: approval.evidenceId
+      } : {}) });
+      let result;
+      try {
+        result = await invoke(args, freeze({ ...context, governance: metadata }));
+      } catch (error) {
+        if (mutating && (confirmedNotStarted(error) || confirmedRefusal(error))) onRefusal?.();
+        if (mutating && confirmedNotStarted(error)) onNotStarted?.();
+        if (!error.governanceOutcome) {
+          // An ambiguous write must stop the continuation until reconciled.
+          if (mutating) throw new GovernedToolError('Kognos write outcome unknown. Reconcile before retrying.');
+          // Recoverable failures allow subsequent tools to run. Claim first.
+          if (beforeHandler) await beforeHandler();
+          throw new GovernedToolError('Kognos MCP request failed', { handlerFailed: true });
+        }
+        const outcome = error.governanceOutcome;
+        const decision = { outcome, evolveBoundary: outcomeToBoundary(outcome),
+          decisionId: error.decisionId, evidenceId: error.evidenceId, citations: error.citations };
+        if (outcome !== 'HUMAN_APPROVAL') {
+          if (onDecision && decision.decisionId && decision.evidenceId) onDecision(decision);
+          throw new GovernedToolError(error.message, decision);
+        }
+        references(decision);
+        if (!error.approvalId) throw new GovernedToolError('Missing proxy approval ID', decision);
+        if (onDecision) onDecision(decision);
+        return { status: 'suspended', ...decision, checkpoint: {
+          decisionId: decision.decisionId, evidenceId: decision.evidenceId,
+          agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash,
+          profileHash, approvalId: error.approvalId, expiresAt: error.expiresAt,
+          requestedAt: new Date().toISOString()
+        } };
+      }
+      const governance = result?.result?._meta?.governance;
+      const refs = references(governance);
+      const outcome = strongestOutcome([governance.outcome, ...statedOutcomes(governance)]);
+      const decision = { ...refs, outcome, evolveBoundary: outcomeToBoundary(outcome) };
+      if (outcome !== 'ALLOW') throw new GovernedToolError('Proxy did not release the tool', decision);
+      if (beforeHandler && !mutating) await beforeHandler();
+      if (onDecision) onDecision(decision);
+      return { status: 'executed', result, ...decision };
+    }
     let data, refs, outcome;
     try {
       data = await this.decision({ toolName, args, hash, context, profileHash, approval }); refs = references(data);

@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, ToolDispatcher } from './dispatcher.js';
+import { mountedCall } from './kognos.js';
 import { ModelClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
@@ -209,19 +210,38 @@ export class GovernedRuntime {
   async #resumeApproved(record, approvalTokenOrVerification, options, releaseHold) {
     const checkpointId = record.checkpointId; const runId = record.resumePayload.state.context.runId;
     const context = { ...record.resumePayload.state.context, ...(options.workloadToken ? { workloadToken: options.workloadToken } : {}) };
-    const verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval: approvalTokenOrVerification, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: argumentsHash(record.toolArgs) }, context);
-    if (verified.decisionId !== record.decisionId || verified.evidenceId !== record.evidenceId || String(verified.approvalId) !== String(record.approvalId) || verified.runId !== record.runId || verified.agentId !== record.agentId || verified.toolName !== record.toolName || verified.argumentsHash !== argumentsHash(record.toolArgs)) throw new Error('Kognita did not verify the approval');
-    if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.dispatcher.releaseRun?.(record.runId); throw new Error(`Approval ${verified.status}`); }
-    if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
+    // Mounted tools submit the exact checkpoint to MCP for a fresh governed
+    // decision. Local checkpoint metadata never authorizes a tool.
+    const handler = this.dispatcher.handlers.get(record.toolName)?.handler;
+    let verified;
+    if (mountedCall(handler, record.toolName)) {
+      const pending = record.resumePayload.pending;
+      if (!context.workloadToken || pending.approvalId !== record.approvalId ||
+          pending.argumentsHash !== argumentsHash(record.toolArgs) ||
+          pending.decisionId !== record.decisionId || pending.evidenceId !== record.evidenceId ||
+          pending.agentId !== record.agentId || pending.runId !== record.runId ||
+          pending.toolName !== record.toolName) throw new Error('Invalid mounted checkpoint');
+      verified = { approvalId: pending.approvalId, decisionId: pending.decisionId, evidenceId: pending.evidenceId };
+    } else {
+      verified = await this.approvalAdapter.verify({ approvalId: record.approvalId, approval: approvalTokenOrVerification, decisionId: record.decisionId, evidenceId: record.evidenceId, runId: record.runId, agentId: record.agentId, toolName: record.toolName, argumentsHash: argumentsHash(record.toolArgs) }, context);
+      if (verified.decisionId !== record.decisionId || verified.evidenceId !== record.evidenceId || String(verified.approvalId) !== String(record.approvalId) || verified.runId !== record.runId || verified.agentId !== record.agentId || verified.toolName !== record.toolName || verified.argumentsHash !== argumentsHash(record.toolArgs)) throw new Error('Kognita did not verify the approval');
+      if (['denied', 'expired', 'cancelled'].includes(verified.status)) { await this.checkpointStore.markClosed(checkpointId, verified.status, {}); this.dispatcher.releaseRun?.(record.runId); throw new Error(`Approval ${verified.status}`); }
+      if (verified.approved !== true) throw new Error('Kognita did not verify the approval');
+    }
     if (activeRuns.get(this).has(runId)) throw new Error('Run already active');
     // If Kognita or its proxy asks for a further approval instead of running the tool, that approval replaces this one.
     let claimed = false; let started = false;
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: verified.decisionId, evidenceId: verified.evidenceId });
     const claim = async () => { if (!claimed) { await this.checkpointStore.claimResuming(checkpointId); claimed = true; this.claimedCheckpointId = checkpointId; } };
-    const handOver = async successor => { await claim(); await close(successor); };
+    let successorId;
+    const handOver = async successor => {
+      await claim();
+      successorId = successor.checkpointId;
+      await close(successor);
+    };
     this.suspensionGuards ??= new Map(); this.suspensionGuards.set(runId, handOver);
     try {
-      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, releaseHold, workloadToken: options.workloadToken, beforeHandler: async () => { await claim(); started = true; }, afterHandler: async () => { if (started) await close(); }, retryable: async () => !started && ['pending', 'approved', ...(claimed ? ['resuming'] : [])].includes((await this.checkpointStore.get(checkpointId))?.status) });
+      const result = await this.resume(record.resumePayload, { ...verified, decisionId: record.decisionId, evidenceId: record.evidenceId, verification: approvalTokenOrVerification, idempotencyKey: createHash('sha256').update(`${checkpointId}:${record.decisionId}:${record.argumentsHash}`).digest('hex') }, { [durableResume]: true, releaseHold, workloadToken: options.workloadToken, beforeHandler: async () => { await claim(); started = true; }, confirmedHold: () => { started = false; }, afterHandler: async () => { if (started) await close(); }, retryable: async () => !started && ['pending', 'approved', ...(claimed ? ['resuming'] : [])].includes((await this.checkpointStore.get(checkpointId))?.status) });
       if (started) await close();
       return result;
     } catch (error) {
@@ -229,7 +249,12 @@ export class GovernedRuntime {
         try { await close(); } catch { /* keep the claim closed to the retry path only when the write succeeds */ }
       } else if (claimed && !close.isClosed()) {
         // No handler ran and the next approval was not saved, so this approval can be retried.
-        if ((await this.checkpointStore.get(checkpointId))?.status === 'resuming') await this.checkpointStore.releaseResuming(checkpointId);
+        if ((await this.checkpointStore.get(checkpointId))?.status === 'resuming') {
+          // A store can lose its acknowledgement after persisting a successor.
+          // Never reopen the old continuation while that successor exists.
+          if (successorId && await this.checkpointStore.get(successorId)) await close();
+          else await this.checkpointStore.releaseResuming(checkpointId);
+        }
       }
       throw error;
     } finally { if (this.suspensionGuards.get(runId) === handOver) this.suspensionGuards.delete(runId); }
@@ -256,9 +281,23 @@ export class GovernedRuntime {
     if (state.context.skill) { this.activeSkills ??= new Map(); this.activeSkills.set(state.context.runId, state.context.skill); }
     if (state.context.lineage) { this.lineages ??= new Map(); this.lineages.set(state.context.runId, state.context.lineage); }
     try {
-      // This attempt can still fail and be retried from the saved state, so its handle is usable only once it has claimed the approval.
-      const claim = options.beforeHandler && (async () => { await options.beforeHandler(); const applySettled = unclaimedHandles.get(handle); unclaimedHandles.delete(handle); applySettled?.(); });
-      const result = await this.tool(state, toolCall, approval, claim, options.afterHandler);
+      // A mounted claim can roll back on a confirmed refusal. Do not
+      // lend its step budget to children while the proxy is deciding.
+      const mounted = mountedCall(this.dispatcher.handlers.get(pending.toolName)?.handler, pending.toolName);
+      const activate = () => {
+        const applySettled = unclaimedHandles.get(handle);
+        unclaimedHandles.delete(handle);
+        applySettled?.();
+      };
+      const claim = options.beforeHandler && (async () => {
+        await options.beforeHandler();
+        if (!mounted) activate();
+      });
+      const result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold);
+      if (mounted && result.status === 'executed') activate();
+      // Only a confirmed hold on the original call proves that the preclaimed
+      // write did not run. Keep the claim until the atomic handoff succeeds.
+      if (mounted && result.status === 'suspended') options.confirmedHold?.();
       if (result.status === 'suspended') { const suspended = await this.suspend(state, toolCall, remainingCalls, result); this.suspendedRuns ??= new Set(); this.suspendedRuns.add(state.context.runId); return suspended; }
       for (let i = 0; i < remainingCalls.length; i++) {
         const next = await this.tool(state, remainingCalls[i]);
@@ -288,7 +327,7 @@ export class GovernedRuntime {
     this.emit('RUN_SUSPENDED', { runId: state.context.runId, ...eventCheckpoint, ...refs });
     return { status: 'suspended', checkpoint, ...refs };
   }
-  async tool(state, call, approval, beforeHandler, afterHandler) {
+  async tool(state, call, approval, beforeHandler, afterHandler, onNotStarted) {
     if (!call?.id || !call.function?.name || typeof call.function.arguments !== 'string') throw new Error('Invalid tool call');
     if (state.allowedTools && !state.allowedTools.includes(call.function.name)) throw new Error('Tool outside run allowlist');
     const entry = this.dispatcher.handlers.get(call.function.name);
@@ -298,11 +337,25 @@ export class GovernedRuntime {
     }
     let args; try { args = JSON.parse(call.function.arguments); } catch { const result = { status: 'executed', failed: true, result: { error: 'Invalid tool arguments' } }; this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, error: result.result }); state.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.result) }); return result; }
     const guard = this.toolGuards?.get(state.context.runId);
-    const before = guard || beforeHandler ? async () => { if (guard) await guard(); if (beforeHandler) await beforeHandler(); } : beforeHandler;
-    let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onDecision: refs => {
+    let reserved = false; let refused = false;
+    const reserve = guard?.reserveMounted && ['propose', 'apply_proposal'].includes(call.function.name)
+      && mountedCall(entry?.handler, call.function.name);
+    const before = guard || beforeHandler ? async () => {
+      if (reserve) { await guard.reserveMounted(); reserved = true; }
+      else if (guard) await guard();
+      if (beforeHandler) await beforeHandler();
+    } : beforeHandler;
+    let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onNotStarted, onRefusal: () => { refused = true; }, onDecision: refs => {
       this.emit('TOOL_CALL_START', { runId: state.context.runId, toolCallId: call.id, toolName: call.function.name, ...refs });
       this.emit('TOOL_CALL_ARGS', { runId: state.context.runId, toolCallId: call.id, args: approvalArguments(call.function.name, args, state.context.workloadToken), ...refs });
     } }); } catch (error) { if ((beforeHandler && error.validationFailed) || (!error.handlerFailed && !error.validationFailed)) throw error; result = { status: 'executed', failed: true, result: { error: error.message, ...(this.mode === 'local' ? {} : eventRefs(error)) }, ...eventRefs(error) }; }
+    finally {
+      // Keep the durable reservation for any ambiguous transport failure.
+      if (reserved) {
+        if (refused || result?.status === 'suspended') await guard.releaseMounted?.();
+        else await guard();
+      }
+    }
     if (result.status === 'executed') {
       if (afterHandler) await afterHandler();
       this.emit('TOOL_CALL_END', { runId: state.context.runId, toolCallId: call.id, ...(result.failed ? { error: result.result } : {}), ...eventRefs(result), ...(Array.isArray(result.result?.sourceCitations) ? { sourceCitations: this.mode === 'local' ? JSON.parse(JSON.stringify(result.result.sourceCitations, withoutReferences)).filter(item => item !== null) : result.result.sourceCitations } : {}) });
@@ -373,7 +426,11 @@ function approvalArguments(tool, args, workloadToken) {
   const sensitive = /secret|token|password|authorization|cookie|api.?key|private.?key|credential/i;
   const clean = value => redactBearer(value.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]')).replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').split(workloadToken || '\0').join('[redacted]');
   const safe = (value, key = '') => { if (sensitive.test(key)) return typeof value === 'string' && value.startsWith('secret://') ? value : '[redacted]'; if (Array.isArray(value)) return value.map(v => safe(v)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k,safe(v,k)])); return typeof value === 'string' ? clean(value) : value; };
-  if (tool === 'propose') { const payload = JSON.stringify(safe(args.payload)); return { kind: args.kind, payloadBytes: Buffer.byteLength(JSON.stringify(args.payload)), payloadPreview: payload.slice(0, 8192), truncated: payload.length > 8192 }; }
+  if ((tool === 'propose' || tool === 'apply_proposal') && args?.payload !== undefined) {
+    const { payload: original, ...rest } = args;
+    const payload = JSON.stringify(safe(original));
+    return { ...safe(rest),
+      kind: safe(args.kind), payloadBytes: Buffer.byteLength(JSON.stringify(args.payload)), payloadPreview: payload.slice(0, 8192), truncated: payload.length > 8192 }; }
   if (tool === 'file_write' && typeof args.content === 'string') { const { content, ...rest } = args; const preview = redactBearer(content.replace(/-----BEGIN [^-\r\n]+-----[\s\S]*?(?:-----END [^-\r\n]+-----|$)/gi, '[redacted]').replace(/\bAuthorization\s*[:=]\s*Bearer\s+[^\s\"',;]+/gi, 'Authorization: Bearer [redacted]')).replace(/\b(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|authorization|key)\b\s*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '[redacted]').replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]+\b/g, '[redacted]').replace(/\b[A-Za-z0-9+/_=-]{24,}\b/g, '[redacted]'); return { ...safe(rest), contentBytes: Buffer.byteLength(content), contentPreview: clean(preview).slice(0, 8192), truncated: preview.length > 8192, contentHash: createHash('sha256').update(content).digest('hex') }; }
   if (tool === 'shell_execute' || tool === 'shell_exec') { const { secrets, ...rest } = args; return { ...safe(rest), ...(secrets ? { secrets: Object.fromEntries(Object.entries(secrets).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
   if (tool === 'browser_fetch') { const { headers, secretHeaders, ...rest } = args; return { ...safe(rest), ...(headers ? { headerNames: Object.keys(headers) } : {}), ...(secretHeaders ? { secretHeaders: Object.fromEntries(Object.entries(secretHeaders).map(([k,v]) => [k, typeof v === 'string' && v.startsWith('secret://') ? v : '[redacted]'])) } : {}) }; }
