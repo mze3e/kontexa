@@ -53,3 +53,41 @@ test('delegated runs require an authenticated reply and a server ID', async t =>
   await assert.rejects(client.openRun(context));
   assert.equal(await client.openRun(context), 'f03d2550-58ba-50ff-ab2b-575c872e501b');
 });
+
+test('a held model step retries through the gateway without a tool dispatch or new step', async t => {
+  const { GovernedRuntime, GovernedToolDispatcher, InMemoryCheckpointStore } = await import('../src/index.js');
+  let calls = 0;
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/v1/chat/completions');
+    assert.equal(req.headers.run_id, 'run');
+    const held = ++calls < 3;
+    const outcome = held ? 'HUMAN_APPROVAL' : 'ALLOW';
+    res.setHeader('x-kognita-governance', 'required');
+    res.statusCode = held ? 403 : 200;
+    res.end(JSON.stringify({ outcome, governance: { outcome, approvalId: '12', decisionId: '2',
+      evidenceId: '3', citations: ['rule'], expiresAt: new Date(Date.now()+60000).toISOString() },
+      choices: [{ message: { role: 'assistant', content: 'released' } }] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const store = new InMemoryCheckpointStore();
+  const runtime = new GovernedRuntime({ checkpointStore: store,
+    manifest: { agentId: 'agent', useCase: 'research', authorityLevel: 'Act with approval', stepCap: 1 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: url, delegationId: 'd' }),
+    dispatcher: new GovernedToolDispatcher({ proxyUrl: url }) });
+  const options = { workloadToken: 'temporary-identity' };
+  const result = await runtime.run({ model: 'fixture', messages: [], principalId: 'alice',
+    purpose: 'research', runId: 'run', ...options });
+  assert.equal(result.status, 'suspended');
+  const id = result.checkpoint.checkpointId;
+  assert.ok(!JSON.stringify(await store.get(id)).includes(options.workloadToken));
+  await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof'));
+  const retry = await runtime.resumeFromCheckpoint(id, 'proof', options);
+  assert.equal(retry.status, 'suspended');
+  await assert.rejects(runtime.resumeFromCheckpoint(id, 'proof', options));
+  const done = await runtime.resumeFromCheckpoint(retry.checkpoint.checkpointId, 'proof', options);
+  assert.equal(done.message.content, 'released');
+  assert.equal(calls, 3);
+});
