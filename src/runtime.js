@@ -3,7 +3,7 @@ import { rejectCredentials, references, redactBearer } from './common.js';
 import { validateManifest } from './evolve.js';
 import { argumentsHash, ToolDispatcher } from './dispatcher.js';
 import { mountedCall } from './kognos.js';
-import { ModelClient } from './gateway.js';
+import { ModelClient, KognitaGatewayClient } from './gateway.js';
 import { EventStream, createEvent } from './agui.js';
 import { GatewayApprovalAdapter } from './approvals.js';
 import { SkillRegistry } from './skills.js';
@@ -43,6 +43,10 @@ export class GovernedRuntime {
   emit(type, fields) { const lineage = this.lineages?.get(fields.runId); const skill = this.activeSkills?.get(fields.runId); const pin = skill ? { name: skill.name, version: skill.version, sha256: skill.sha256, decisionId: skill.decisionId, evidenceId: skill.evidenceId, citations: skill.citations } : undefined; const event = createEvent(type, scrub({ ...(this.mode === 'local' ? localFields(fields) : fields), ...(lineage ? { lineage: this.mode === 'local' ? localLineage(lineage) : lineage } : {}), ...(pin ? { skill: this.mode === 'local' ? localFields(pin) : pin } : {}), ...(this.mode === 'local' || type === 'RUN_STARTED' ? { mode: this.mode } : {}) }, this.credentials?.get(fields.runId)));  this.events.emit(event); return event; }
   async run(input = {}) {
     const safe = input && typeof input === 'object' ? { messages: input.messages, model: input.model, tools: input.tools, sessionId: input.sessionId, runId: input.runId, workloadToken: input.workloadToken, purpose: input.purpose, subject: input.subject, location: input.location, principalId: input.principalId, lineage: input.lineage, allowedTools: input.allowedTools, maxSteps: input.maxSteps, skill: input.skill, scopes: input.scopes, entitlements: input.entitlements, permissions: input.permissions, profileHash: input.profileHash, sandboxProfile: input.sandboxProfile, decisionId: input.decisionId, evidenceId: input.evidenceId, delegationDepth: input.delegationDepth, rootRunId: input.rootRunId } : {};
+    if (safe.runId === undefined && this.gateway instanceof KognitaGatewayClient && this.gateway.delegated) {
+      safe.runId = await this.gateway.openRun({ agentId: this.manifest.agentId, principalId: safe.principalId,
+        workloadToken: safe.workloadToken, purpose: safe.purpose });
+    }
     return this.#executeRun(safe);
   }
   async #executeRun({ messages, model, tools, sessionId = randomUUID(), runId = randomUUID(), workloadToken, purpose, subject, location, principalId, lineage, allowedTools, maxSteps, skill, scopes, entitlements, permissions, profileHash, sandboxProfile, decisionId, evidenceId, delegationDepth, rootRunId } = {}, resumedActivation, releaseHold) {

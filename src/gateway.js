@@ -14,8 +14,33 @@ export class KognitaGatewayClient extends ModelClient {
     }
     this.#delegationId = config.delegationId;
     try { this.url = validateUrl(config.gatewayUrl); } catch (cause) { throw new KognitaGatewayError('Invalid Kognita gateway configuration', { cause }); }
+    const endpoint = new URL(this.url);
+    if (this.delegated && endpoint.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname))
+      throw new KognitaGatewayError('Delegated gateway requires HTTPS outside loopback');
     this.timeoutMs = config.timeoutMs ?? 10000;
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new KognitaGatewayError('Invalid timeout');
+  }
+  get delegated() { return Boolean(this.#delegationId); }
+  async openRun(context = {}) {
+    const endpoint = new URL(this.url);
+    if (!this.delegated || context.runId !== undefined || (endpoint.protocol !== 'https:' &&
+        !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname))) {
+      throw new KognitaGatewayError('Invalid delegated run configuration');
+    }
+    const headers = { agent_name: context.agentId, agent_credential: context.workloadToken,
+      delegation_id: this.#delegationId, principal: context.principalId, purpose: context.purpose,
+      'x-kognita-governance': 'required', 'content-type': 'application/json' };
+    if (Object.values(headers).some(value => typeof value !== 'string' || !value.trim() ||
+        /[\r\n]/.test(value))) throw new KognitaGatewayError('Incomplete run identity');
+    try {
+      const response = await request(this.url + '/v1/runs', { method: 'POST', headers, body: '{}' }, this.timeoutMs);
+      if (response.status !== 200 || response.headers.get('x-kognita-governance') !== 'required')
+        throw new Error('Run refused');
+      const data = await response.json();
+      if (typeof data?.runId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(data.runId))
+        throw new Error('Invalid run ID');
+      return data.runId;
+    } catch { throw new KognitaGatewayError('Unable to open delegated run'); }
   }
   async complete(body, context = {}) {
     try {
