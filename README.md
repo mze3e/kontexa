@@ -88,3 +88,10 @@ A custom `CheckpointStore` must refuse to `save` a checkpoint ID that it already
 An older Kontexa version ignores the tool allowlist, permission, scope and step limits stored in newer checkpoints. Resolve open checkpoints before rolling back.
 
 For inbox retries, an approval adapter must return the approval proof in the `approval` field of its decision response.
+
+### Local test environment
+
+`npm test` starts Node's test runner with a temporary home and temp directory,
+UTC and a fixed locale. Only the executable search path and Windows system
+root are inherited. Tests supply their own synthetic fixtures. Run the suite
+from the repository root. This launcher applies only to the tests.
