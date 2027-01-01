@@ -14,6 +14,8 @@ const modelStep = 'kognita.model_call';
 const modelRequest = state => ({ model: state.model, messages: state.messages,
   ...(state.tools === undefined ? {} : { tools: state.tools }) });
 const modelBinding = state => ({ digest: argumentsHash(JSON.parse(JSON.stringify(modelRequest(state)))) });
+// The proxy decides and runs these calls. A retry is the exact call again, never a local authorization.
+const proxied = (dispatcher, handler, toolName) => dispatcher instanceof KognitaMcpDispatcher || Boolean(mountedCall(handler, toolName));
 const durableResume = Symbol('durableResume');
 const activatedSkill = Symbol('activatedSkill');
 const activeRuns = new WeakMap();
@@ -233,7 +235,7 @@ export class GovernedRuntime {
     // decision. Local checkpoint metadata never authorizes a tool.
     const handler = this.dispatcher.handlers.get(record.toolName)?.handler;
     let verified;
-    if (record.resumePayload.pending?.modelHold === true || mountedCall(handler, record.toolName)) {
+    if (record.resumePayload.pending?.modelHold === true || proxied(this.dispatcher, handler, record.toolName)) {
       const pending = record.resumePayload.pending;
       if (!context.workloadToken || pending.approvalId !== record.approvalId ||
           pending.argumentsHash !== argumentsHash(record.toolArgs) ||
@@ -302,7 +304,7 @@ export class GovernedRuntime {
     try {
       // A mounted claim can roll back on a confirmed refusal. Do not
       // lend its step budget to children while the proxy is deciding.
-      const mounted = mountedCall(this.dispatcher.handlers.get(pending.toolName)?.handler, pending.toolName);
+      const mounted = proxied(this.dispatcher, this.dispatcher.handlers.get(pending.toolName)?.handler, pending.toolName);
       const activate = () => {
         const applySettled = unclaimedHandles.get(handle);
         unclaimedHandles.delete(handle);

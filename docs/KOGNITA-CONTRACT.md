@@ -200,9 +200,18 @@ only. Use TLS outside loopback. Tool code must scope access to the verified
 identity supplied as the second argument. Return MCP content that the
 agent's field policy permits. Never echo the credential or HTTP headers.
 
+A call that needs approval suspends the run. Kontexa accepts the hold only
+as a complete refusal from the proxy that names one pending approval with
+its decision and evidence. An operator signs the decision in Kognita, as its
+docs/authenticated-mcp.md describes. resumeFromCheckpoint then sends the
+same call again with fresh workload credentials, and no local approval can
+release it. If the approval is still pending, a new checkpoint replaces the
+old one. A refused, failed or uncertain retry closes the checkpoint, so it
+is never sent again. Reconcile it in Kognita first.
+
 This stage supports stateless calls to explicitly named tools. Tool
-discovery, session forwarding, generic tool approval resume, native tool
-migration, routines and child delegation remain outside this dispatcher.
+discovery, session forwarding, native tool migration, routines and child
+delegation remain outside this dispatcher.
 
 ### Isolated runtime preflight
 
