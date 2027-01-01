@@ -220,3 +220,26 @@ and backend secrets in the environment before startup and checkpoint resume.
 This check cannot discover arbitrary renamed secrets or keys on disk.
 Standalone local mode keeps its existing credential handling. The ordinary
 doctor command checks reachability without certifying deployment isolation.
+
+### Read-only file backend
+
+Use `createProxyFileHandler({credential, bindings})` on the private tool
+host. Each binding has a host-controlled absolute workspaceRoot, an identity
+containing agentId, principalId, purpose, delegationId and runId, a files
+array of `{path, classification}` with permitted basenames, and a
+maxClassification. Labels are C0, C1 or C2. Startup fails for a missing label,
+a label above maxClassification, restricted (C3) material, or a file that is
+not UTF-8 text. Only use trusted immutable
+source directories during startup. The host loads selected files once
+through the sandboxed reader. It rejects links and serves only that snapshot.
+Restart with fresh bindings to rotate the scope or change contents.
+
+Register file_read and file_list with the agent's proxy dispatcher and
+Kognita deployment. Each reply carries its label. Kognita treats it as a floor,
+classifies the text itself, and withholds the reply when it exceeds the
+approved tool permission or the run ceiling. A C2 reply needs a permission
+with client_data set. The list is limited to approved basenames and
+carries the highest label of its files. Reads take
+a single path. Never put credentials into a published workspace.
+Writes, shell commands, outbound requests, child agents and routines
+are excluded from this backend.
