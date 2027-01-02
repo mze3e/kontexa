@@ -1,6 +1,6 @@
 {
   "name": "kontexa",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Open-source agent runtime. Runs alone, or governed by Kognita, where every model and tool call goes through Kognita.",
   "license": "MIT",
   "author": "Ahmed Muzammil",
