@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import fs from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as k from '../src/index.js';
@@ -80,6 +82,20 @@ test('with Kognita and no checkpoint store, one approval runs a tool once', asyn
   await assert.rejects(runtime.resume(structuredClone(checkpoint), approval), /already used/); assert.equal(ran, 1);
 });
 
+test('a handler that already ran keeps its approval marked used even if the result cannot be serialized', async t => {
+  let ran = 0;
+  const p = await proxy(t, { outcome: body => !body.approval ? 'HUMAN_APPROVAL' : 'ALLOW', replies: [call('send')] });
+  const circular = {}; circular.self = circular;
+  const { runtime } = runtimeFor(p, { send: () => { ran += 1; return circular; } });
+  const { checkpoint } = await runtime.run({ model: 'm', messages: [] });
+  const approval = { approvalId: 'a1', decisionId: 'd', evidenceId: 'e' };
+  // The handler ran and returned before the checkpoint-store-less resume failed to serialize the result.
+  await assert.rejects(runtime.resume(checkpoint, approval));
+  assert.equal(ran, 1);
+  await assert.rejects(runtime.resume(structuredClone(checkpoint), approval), /already used/);
+  assert.equal(ran, 1, 'the handler that already ran must not run again');
+});
+
 test('a run keeps its result when a listener closes the stream after a tool ran', async t => {
   const p = await proxy(t, { replies: [call('send')] }); const events = new k.EventStream(); let ran = 0;
   const { runtime } = runtimeFor(p, { send: () => { ran += 1; events.close(); return 'ok'; } }, { events });
@@ -96,6 +112,23 @@ test('a lock left by a crashed process with the same number is recovered, and a 
   await leave({ ...live, nonce: 'crashed', started: `${live.started}0` });
   await store.save({ checkpointId: 'x', status: 'pending', expiresAt: null }); assert.equal((await store.get('x')).checkpointId, 'x');
   await leave({ ...live, nonce: 'live' });
+  await assert.rejects(store.get('x'), /lock unavailable/);
+});
+
+test('an unreadable /proc/<pid>/stat does not make a live lock owner look dead', { skip: process.platform !== 'linux' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'kontexa-lock-unreadable-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'c.json'); const lock = `${path}.lock`; const store = new k.FileCheckpointStore(path, { staleLockMs: 50 });
+  let live; const probe = new k.FileCheckpointStore(path); await probe.locked(async () => { live = JSON.parse(await readFile(`${lock}/owner.json`, 'utf8')); });
+  assert.equal(live.pid, process.pid); assert.ok(live.started);
+  const leave = async owner => { await mkdir(lock); await writeFile(`${lock}/owner.json`, JSON.stringify(owner)); const old = new Date(Date.now() - 60000); await utimes(lock, old, old); };
+  // A still-live owner (this very process), but the checker cannot read its /proc/<pid>/stat,
+  // for example on a hidepid mount or when the checker runs as another user.
+  await leave({ ...live, nonce: 'live-unreadable' });
+  const real = fs.promises.readFile;
+  fs.promises.readFile = (file, ...rest) => /\/proc\/\d+\/stat$/.test(String(file))
+    ? Promise.reject(Object.assign(new Error('EACCES'), { code: 'EACCES' })) : real(file, ...rest);
+  syncBuiltinESMExports();
+  t.after(() => { fs.promises.readFile = real; syncBuiltinESMExports(); });
   await assert.rejects(store.get('x'), /lock unavailable/);
 });
 

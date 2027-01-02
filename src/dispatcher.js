@@ -23,7 +23,7 @@ export class ToolDispatcher {
     this.handlers = new Map();
   }
   register(name, handler, profileHash, validate, normalize, binding = {}) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); if (this.handlers.has(name)) throw new Error('Duplicate tool registration'); this.handlers.set(name, { handler, profileHash, validate, normalize, requiredPermissions: binding.requiredPermissions ?? handler.requiredPermissions, requiredScopes: binding.requiredScopes ?? handler.requiredScopes, ...binding }); }
-  async dispatch({ toolName, args, context, approval, onDecision, beforeHandler, onNotStarted, onRefusal }) {
+  async dispatch({ toolName, args, context, approval, onDecision, beforeHandler, onNotStarted, onRefusal, onHandlerStart }) {
     if (typeof toolName !== 'string' || !toolName || !context?.agentId || !context?.runId) throw new GovernedToolError('Tool and run identity are required');
     const keys = ['runId', 'sessionId', 'agentId', 'useCase', 'workloadToken', 'purpose', 'subject', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions', 'skill', 'profileHash'];
     const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
@@ -100,9 +100,14 @@ export class ToolDispatcher {
     if (!handler) throw new GovernedToolError('Tool is not registered', governance);
     if (beforeHandler) await beforeHandler();
     if (approval) await this.approvalUsed(approval);
+    // The handler is about to run only once approval consumption has actually succeeded.
+    onHandlerStart?.();
     const metadata = freeze({ ...governance, argumentsHash: hash, ...(approval ? { approval: structuredClone(approval), approvalId: approval.approvalId, idempotencyKey: approval.idempotencyKey } : {}) });
     const handlerContext = freeze({ ...context, governance: metadata });
-    let result; try { result = await handler(args, handlerContext); } catch (error) { if (error.governanceOutcome) { const proxyOutcome = error.governanceOutcome; const proxyGovernance = { ...governance, ...(error.decisionId ? { decisionId: error.decisionId } : {}), ...(error.evidenceId ? { evidenceId: error.evidenceId } : {}), outcome: proxyOutcome, evolveBoundary: outcomeToBoundary(proxyOutcome) }; if (proxyOutcome === 'HUMAN_APPROVAL') return { status: 'suspended', ...proxyGovernance, checkpoint: { decisionId: proxyGovernance.decisionId, evidenceId: proxyGovernance.evidenceId, agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash, profileHash, approvalId: normalizeApprovalId(error.approvalId ?? data.approvalId ?? data.approval?.approvalId ?? data.approval_id), expiresAt: error.expiresAt ?? data.expiresAt ?? data.approval?.expiresAt, requestedAt: new Date().toISOString() } }; throw new GovernedToolError(`Tool ${proxyOutcome.toLowerCase()}`, proxyGovernance); } const message = String(error?.message ?? 'Tool failed').replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:]+[\/\\])*[^\s:]*/g, '[path]'); throw new GovernedToolError(message, { ...governance, handlerFailed: true }); }
+    let result; try { result = await handler(args, handlerContext); } catch (error) { if (error.governanceOutcome) { const proxyOutcome = error.governanceOutcome; const proxyGovernance = { ...governance, ...(error.decisionId ? { decisionId: error.decisionId } : {}), ...(error.evidenceId ? { evidenceId: error.evidenceId } : {}), outcome: proxyOutcome, evolveBoundary: outcomeToBoundary(proxyOutcome) }; if (proxyOutcome === 'HUMAN_APPROVAL') return { status: 'suspended', ...proxyGovernance, checkpoint: { decisionId: proxyGovernance.decisionId, evidenceId: proxyGovernance.evidenceId, agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash, profileHash, approvalId: normalizeApprovalId(error.approvalId ?? data.approvalId ?? data.approval?.approvalId ?? data.approval_id), expiresAt: error.expiresAt ?? data.expiresAt ?? data.approval?.expiresAt, requestedAt: new Date().toISOString() } }; throw new GovernedToolError(`Tool ${proxyOutcome.toLowerCase()}`, proxyGovernance); }
+      // A non-delegated write with an unknown outcome must stop the run until reconciled, not be retried as a recoverable handler failure.
+      if (error.writeOutcomeUnknown) throw new GovernedToolError('Kognos write outcome unknown. Reconcile before retrying.', governance);
+      const message = String(error?.message ?? 'Tool failed').replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:]+[\/\\])*[^\s:]*/g, '[path]'); throw new GovernedToolError(message, { ...governance, handlerFailed: true }); }
     return { status: 'executed', result, ...governance };
   }
 }
@@ -126,7 +131,8 @@ function heldCall(response, data, id) {
   if (response.status !== 403 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'result') ||
       data.error.code !== -32003 || data.error.message !== 'HUMAN_APPROVAL' || hold?.outcome !== 'HUMAN_APPROVAL' ||
       typeof hold.approvalId !== 'string' || !/^[1-9][0-9]*$/.test(hold.approvalId) ||
-      typeof hold.expiresAt !== 'string' || !Number.isFinite(Date.parse(hold.expiresAt))) return null;
+      typeof hold.expiresAt !== 'string' || !Number.isFinite(Date.parse(hold.expiresAt)) ||
+      strongestOutcome(statedOutcomes(hold)) !== 'HUMAN_APPROVAL') return null;
   return { ...references(hold), outcome: 'HUMAN_APPROVAL', evolveBoundary: outcomeToBoundary('HUMAN_APPROVAL'),
     approvalId: hold.approvalId, expiresAt: hold.expiresAt };
 }
@@ -189,9 +195,12 @@ export class KognitaMcpDispatcher extends ToolDispatcher {
           approvalId, expiresAt, requestedAt: new Date().toISOString() } };
       }
       if (response.status !== 200 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'error') ||
-          data.result?.isError || data.result?._meta?.governance?.outcome !== 'ALLOW') throw new Error();
-      const refs = references(data.result._meta.governance);
-      const decision = { ...refs, outcome: 'ALLOW', evolveBoundary: outcomeToBoundary('ALLOW') };
+          data.result?.isError) throw new Error();
+      const governance = data.result?._meta?.governance;
+      const outcome = strongestOutcome([governance.outcome, ...statedOutcomes(governance)]);
+      if (outcome !== 'ALLOW') throw new Error();
+      const refs = references(governance);
+      const decision = { ...refs, outcome, evolveBoundary: outcomeToBoundary(outcome) };
       onDecision?.(decision);
       return { ...decision, status: 'executed', result: data.result };
     } catch { throw new GovernedToolError('MCP execution withheld or uncertain. Reconcile before retrying.'); }

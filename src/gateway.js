@@ -66,6 +66,7 @@ export class KognitaGatewayClient extends ModelClient {
         const data = await response.json();
         const hold = data?.governance;
         if (hold?.outcome === 'HUMAN_APPROVAL' && data.outcome === hold.outcome &&
+            strongestOutcome(statedOutcomes(data)) === 'HUMAN_APPROVAL' &&
             typeof hold.approvalId === 'string' && /^[1-9][0-9]*$/.test(hold.approvalId) &&
             typeof hold.expiresAt === 'string' && Number.isFinite(Date.parse(hold.expiresAt)))
           throw new ModelHold(hold);
