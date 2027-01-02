@@ -126,7 +126,8 @@ function heldCall(response, data, id) {
   if (response.status !== 403 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'result') ||
       data.error.code !== -32003 || data.error.message !== 'HUMAN_APPROVAL' || hold?.outcome !== 'HUMAN_APPROVAL' ||
       typeof hold.approvalId !== 'string' || !/^[1-9][0-9]*$/.test(hold.approvalId) ||
-      typeof hold.expiresAt !== 'string' || !Number.isFinite(Date.parse(hold.expiresAt))) return null;
+      typeof hold.expiresAt !== 'string' || !Number.isFinite(Date.parse(hold.expiresAt)) ||
+      strongestOutcome(statedOutcomes(hold)) !== 'HUMAN_APPROVAL') return null;
   return { ...references(hold), outcome: 'HUMAN_APPROVAL', evolveBoundary: outcomeToBoundary('HUMAN_APPROVAL'),
     approvalId: hold.approvalId, expiresAt: hold.expiresAt };
 }
@@ -189,9 +190,12 @@ export class KognitaMcpDispatcher extends ToolDispatcher {
           approvalId, expiresAt, requestedAt: new Date().toISOString() } };
       }
       if (response.status !== 200 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'error') ||
-          data.result?.isError || data.result?._meta?.governance?.outcome !== 'ALLOW') throw new Error();
-      const refs = references(data.result._meta.governance);
-      const decision = { ...refs, outcome: 'ALLOW', evolveBoundary: outcomeToBoundary('ALLOW') };
+          data.result?.isError) throw new Error();
+      const governance = data.result?._meta?.governance;
+      const outcome = strongestOutcome([governance.outcome, ...statedOutcomes(governance)]);
+      if (outcome !== 'ALLOW') throw new Error();
+      const refs = references(governance);
+      const decision = { ...refs, outcome, evolveBoundary: outcomeToBoundary(outcome) };
       onDecision?.(decision);
       return { ...decision, status: 'executed', result: data.result };
     } catch { throw new GovernedToolError('MCP execution withheld or uncertain. Reconcile before retrying.'); }

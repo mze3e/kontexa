@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { GovernedToolDispatcher, KognosClient, registerKognosTools, FIRM_BRAIN_TOOLS } from '../src/index.js';
+import { createEnvironmentProfile } from '../src/sandbox.js';
 
 test('Firm Brain tools pass through decision and MCP proxy', async t => {
   const calls = [];
@@ -536,4 +537,53 @@ test('only an explicit credential refusal releases a denied claim', async t => {
       context, beforeHandler: async () => {}, onNotStarted: () => released++ }));
     assert.equal(released, Number(flag === true));
   }
+});
+
+test('an unbound hold for a mutating call is never propagated as a retryable write refusal', async t => {
+  // A reply with a mismatched JSON-RPC id is for another request, so it cannot prove this
+  // request's own write is on hold. Propagating it would let a retry resend the write.
+  const f = await fixture(t, { delegationId: 'grant', allowWrites: true, mcp(req, res, body) {
+    const data = { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'ticket', expiresAt: '2099-01-01T00:00:00Z' };
+    res.statusCode = 403;
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 'another-request-id', error: { code: -32003, message: 'HUMAN_APPROVAL', data } }));
+  } });
+  await assert.rejects(f.client.call('propose', { kind: 'working', payload: {} }, context), /Reconcile before retrying/);
+});
+
+test('a delegation approval does not reopen after its mounted write may have been sent', async t => {
+  const { GovernedRuntime, KognitaGatewayClient, InMemoryCheckpointStore } = await import('../src/index.js');
+  const { DelegationRunner } = await import('../src/delegation.js');
+  let proposals = 0;
+  const f = await fixture(t, { delegationId: 'grant', allowWrites: true, outcome: 'HUMAN_APPROVAL',
+    tool: 'propose', args: { kind: 'working', payload: {} }, mcp(req, res, body) {
+      proposals++;
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [],
+        _meta: { governance: { ...refs, outcome: 'ALLOW' } } } }));
+    } });
+  const profile = createEnvironmentProfile({ workspaceRoot: process.cwd() });
+  const store = new InMemoryCheckpointStore();
+  const approvalAdapter = { verify: async request => ({ ...request, approved: true, approver: 'Pat' }) };
+  const runtime = new GovernedRuntime({ manifest: { agentId: 'parent', useCase: 'case', authorityLevel: 'Act with approval', stepCap: 6 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: f.url, delegationId: f.config.delegationId }), dispatcher: f.dispatcher,
+    checkpointStore: store, approvalAdapter });
+  const runner = new DelegationRunner({ dispatcher: f.dispatcher, runtime });
+  const parentContext = { runId: 'parent-run', sessionId: 's', agentId: 'parent', purpose: 'research', subject: 's',
+    principalId: 'alice', useCase: 'case', profileHash: profile.profileHash, scopes: [], entitlements: [], permissions: [],
+    decisionId: 'd', evidenceId: 'e', workloadToken: 'parent-token' };
+  const handle = runtime.registerRun({ context: parentContext, allowedTools: ['propose'], sandboxProfile: profile, maxSteps: 6, steps: 0 });
+  const childSpec = { agentId: 'child', maxSteps: 3, messages: [], model: 'm', purpose: 'research', subject: 's',
+    principalId: 'alice', useCase: 'case', allowedTools: ['propose'], scopes: [], entitlements: [], permissions: [],
+    sandboxProfile: profile, profileHash: profile.profileHash };
+  const child = await runner.delegate({ parentHandle: handle, child: childSpec, workloadToken: 'parent-token', childWorkloadToken: 'child-token' });
+  assert.equal(child.status, 'suspended');
+  // One injected failure of the checkpoint write that closes the approval after the write was sent.
+  const markResumed = store.markResumed.bind(store); let failOnce = true;
+  store.markResumed = async (...args) => { if (failOnce) { failOnce = false; throw new Error('disk full'); } return markResumed(...args); };
+  const resume = () => runner.resumeDelegation({ checkpointId: child.checkpointId, approvalId: 'approval', approval: 'proof',
+    workloadToken: 'parent-token', childWorkloadToken: 'child-token' });
+  await assert.rejects(resume(), /disk full/);
+  assert.equal(proposals, 1, 'the mounted write was sent exactly once');
+  assert.equal((await store.get(child.checkpointId)).status, 'resumed', 'the retried close must not leave the approval reopened');
+  await assert.rejects(resume(), /not pending/);
+  assert.equal(proposals, 1, 'a second resume must not resend the write');
 });

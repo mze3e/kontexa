@@ -175,8 +175,12 @@ model. The client requires a gateway acknowledgement and a governed ALLOW
 with decision ID, evidence ID and citations. It refuses missing identity,
 old gateways without acknowledgement and all non-ALLOW outcomes.
 
-The model provider is simulated in the paired HTTP test. Migration of
-general proxy tools and model approval resumption remain separate work.
+The model provider is simulated in the paired HTTP test. A held model
+call suspends to a checkpoint and resumes through
+`resumeFromCheckpoint` once Kognita releases the retried call with
+ALLOW; `runtime.js` and the retry workflow test at
+`test/model-governance.test.mjs:60-102` cover this. Migration of
+general proxy tools remains separate work.
 
 When a delegated runtime starts without a run ID, it opens one with
 `POST /v1/runs` and an empty JSON object. The gateway binds the root

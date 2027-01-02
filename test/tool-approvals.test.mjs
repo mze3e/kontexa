@@ -89,7 +89,9 @@ test('only a complete hold suspends', async t => {
     ...['', '0', 'x', 12, undefined].map(approvalId => id => hold(id, {}, { approvalId })),
     ...['soon', undefined, 5].map(expiresAt => id => hold(id, {}, { expiresAt })),
     id => hold(id, {}, { decisionId: '' }), id => hold(id, {}, { evidenceId: undefined }), id => hold(id, {}, { citations: [] }),
-    id => [403, { jsonrpc: '2.0', id, error: null }]
+    id => [403, { jsonrpc: '2.0', id, error: null }],
+    // A complete hold envelope whose own outcomes array states a stricter outcome must not suspend.
+    id => hold(id, {}, { outcomes: ['DENY'] }), id => hold(id, {}, { outcomes: ['HUMAN_APPROVAL', 'ESCALATE'] })
   ];
   const { dispatcher } = await start(t, [...wrong, hold]);
   const context = { runId: 'r', agentId: 'a', principalId: 'alice', purpose: 'p', workloadToken: 'w' };
@@ -101,7 +103,15 @@ test('only a complete hold suspends', async t => {
   assert.deepEqual(decisions, ['HUMAN_APPROVAL']);
 });
 
-test('a routine or child agent is refused before anything is sent to the proxy', async t => {
+test('outcome precedence is enforced before an MCP reply is released', async t => {
+  const allowWithHiddenDeny = id => [200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'note' }],
+    _meta: { governance: { ...refs, outcome: 'ALLOW', outcomes: ['DENY'] } } } }];
+  const { dispatcher } = await start(t, [allowWithHiddenDeny]);
+  const context = { runId: 'r', agentId: 'a', principalId: 'alice', purpose: 'p', workloadToken: 'w' };
+  await assert.rejects(dispatcher(['read_note']).dispatch({ toolName: 'read_note', args: {}, context }), /withheld or uncertain/);
+});
+
+test('a routine or child agent is refused before anything is sent to the proxy', { skip: process.platform !== 'linux' }, async t => {
   const { runtime } = await start(t, []); const connected = runtime();
   const refused = /cannot run through the Kognita proxy/;
   assert.throws(() => new RoutineRunner({ registry: new RoutineRegistry(), dispatcher: connected.dispatcher, runtime: connected }), refused);

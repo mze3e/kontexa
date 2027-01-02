@@ -94,12 +94,20 @@ export class DelegationRunner {
     const close = approvalCloser(this.checkpointStore, checkpointId, { decisionId: refs.decisionId, evidenceId: refs.evidenceId });
     // A resuming delegation is already exclusively claimed. Crash recovery
     // closes that claim, so defer final settlement until the proxy replies.
-    close.reserveMounted = async () => {};
+    // Track whether the mounted write may have reached the proxy. It is
+    // cleared only by a confirmed refusal or a hold that replaces this
+    // approval; otherwise a retry could send the write again.
+    let mountedSent = false;
+    close.reserveMounted = async () => { mountedSent = true; };
+    close.releaseMounted = async () => { mountedSent = false; };
     let settled = false;
     try { const result = await this.execute(parent, child, lineage, runId, refs, credential, workloadToken, restricted, close); settled = true; await close(); return result; }
     catch (error) {
       if (!settled && !close.isClosed()) {
-        if (error.delegationRetryUnsafe) await close();
+        // An outstanding reservation means the write may already have been sent, so this
+        // approval must not reopen. A failed close here leaves it in `resuming`, where only
+        // recoverResuming can close it.
+        if (error.delegationRetryUnsafe || mountedSent) await close();
         else if ((await this.checkpointStore.get(checkpointId))?.status === 'resuming') {
           const used = spentSteps + (error.delegationSpentSteps ?? 0);
           const released = await this.checkpointStore.releaseResuming(checkpointId, error.delegationSpentSteps ? { spentSteps: used } : undefined);

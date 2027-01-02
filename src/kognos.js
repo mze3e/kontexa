@@ -230,6 +230,12 @@ export class KognosClient {
           if (bound && response.status === 403 && data.error.code === -32003 &&
               ['DENY', 'ESCALATE', 'HUMAN_APPROVAL'].includes(detail.outcome) &&
               detail.outcome === error.governanceOutcome) refusals.add(error);
+          // An unbound HUMAN_APPROVAL cannot prove this request's own write is on hold. For a
+          // mutating call, propagating it as a retryable checkpoint could replay the write;
+          // treat the outcome as unknown and require reconciliation instead. Reads stay retryable.
+          if (!bound && error.governanceOutcome === 'HUMAN_APPROVAL' && (toolName === 'propose' || toolName === 'apply_proposal')) {
+            delete error.governanceOutcome; delete error.approvalId; delete error.decisionId; delete error.evidenceId; delete error.expiresAt;
+          }
           throw error;
         }
         if (!response.ok) throw new Error('MCP request failed');

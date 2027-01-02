@@ -311,16 +311,22 @@ export class GovernedRuntime {
         unclaimedHandles.delete(handle);
         applySettled?.();
       };
-      const claim = options.beforeHandler && (async () => {
-        await options.beforeHandler();
+      // Set as soon as the handler is about to run, so a later failure (even one that happens
+      // after the handler returns) is never mistaken for an approval that never started.
+      let handlerStarted = false;
+      const claim = async () => {
+        handlerStarted = true;
+        await options.beforeHandler?.();
         if (!mounted) activate();
-      });
+      };
       if (pending.modelHold === true) {
         if (!options[durableResume] || !(this.gateway instanceof KognitaGatewayClient) || !this.gateway.delegated ||
             pending.toolName !== modelStep || this.dispatcher.handlers.has(modelStep) || remainingCalls.length ||
             pending.argumentsHash !== argumentsHash(modelBinding(state))) throw new Error('Invalid model checkpoint');
         await claim();
-        return await this.loop(state, options);
+        // Mounted, the claim above leaves the handle unclaimed. Activate only once the
+        // retried model call itself returns ALLOW, so a renewed hold stays safe to roll back.
+        return await this.loop(state, { ...options, activate: mounted ? activate : undefined });
       }
       // Without a store nothing else records that this approval was used. A new process cannot know, so a run that must
       // survive a restart needs a checkpoint store.
@@ -329,7 +335,9 @@ export class GovernedRuntime {
       if (once) this.#usedApprovals.add(once);
       let result; try { result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold); } catch (error) {
         // Kognita did not confirm the approval, so the tool did not start and a later attempt may use it.
-        if (once && !mounted) this.#usedApprovals.delete(once);
+        // Once the handler has started, keep the marker: a later failure, even one that happens
+        // after the handler returns, must not permit a second execution.
+        if (once && !mounted && !handlerStarted) this.#usedApprovals.delete(once);
         throw error;
       }
       if (mounted && result.status === 'executed') activate();
@@ -429,6 +437,7 @@ export class GovernedRuntime {
           return suspended;
         }
         await modelRetry?.afterHandler?.();
+        await modelRetry?.activate?.();
         modelRetry = undefined;
         const refs = { ...references(response), evolveBoundary: 'Always do' };
         state.updateReferences?.(refs);

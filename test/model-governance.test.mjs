@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
 import { KognitaGatewayClient } from '../src/index.js';
 
 test('delegated completions require gateway acknowledgement and an evidenced allow', async t => {
@@ -110,11 +113,66 @@ test('malformed approvals and conflicting outcomes never create a hold', async t
   await once(server, 'listening');
   t.after(() => server.close());
   const client = new KognitaGatewayClient({ gatewayUrl:'http://127.0.0.1:' + server.address().port, delegationId:'grant' });
-  for (const [approvalId, outcome] of [['0','HUMAN_APPROVAL'], ['01','HUMAN_APPROVAL'], [3,'HUMAN_APPROVAL'],
-      ['12','DENY'], ['12','HUMAN_APPROVAL']]) {
-    packet = { outcome, governance: { outcome:'HUMAN_APPROVAL', approvalId, decisionId:'2', evidenceId:'3', citations:['policy'], expiresAt:new Date(Date.now()+60000).toISOString() }};
+  for (const [approvalId, outcome, outcomes] of [['0','HUMAN_APPROVAL'], ['01','HUMAN_APPROVAL'], [3,'HUMAN_APPROVAL'],
+      ['12','DENY'], ['12','HUMAN_APPROVAL'],
+      // A complete hold whose own outcomes state a stricter outcome must not be released as a hold.
+      ['12','HUMAN_APPROVAL',['DENY']], ['12','HUMAN_APPROVAL',['HUMAN_APPROVAL','ESCALATE']]]) {
+    packet = { outcome, governance: { outcome:'HUMAN_APPROVAL', approvalId, decisionId:'2', evidenceId:'3', citations:['policy'],
+      expiresAt:new Date(Date.now()+60000).toISOString(), ...(outcomes ? { outcomes } : {}) }};
     await assert.rejects(client.complete({model:'m',messages:[]}, {
       agentId:'agent',principalId:'alice',purpose:'research',workloadToken:'token',runId:'run'
-    }), err => (err instanceof ModelHold) === (approvalId === '12' && outcome === 'HUMAN_APPROVAL'));
+    }), err => (err instanceof ModelHold) === (approvalId === '12' && outcome === 'HUMAN_APPROVAL' && !outcomes));
   }
+});
+
+test('a held model call activates its handle only once the retry itself returns ALLOW under the MCP dispatcher',
+    { skip: process.platform !== 'linux' }, async t => {
+  const { GovernedRuntime, KognitaMcpDispatcher, InMemoryCheckpointStore } = await import('../src/index.js');
+  let chats = 0;
+  const later = new Date(Date.now() + 60000).toISOString();
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/mcp') {
+      return res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'note' }],
+        _meta: { governance: { decisionId: 'rd', evidenceId: 're', citations: ['note'], outcome: 'ALLOW' } } } }));
+    }
+    chats++;
+    res.setHeader('x-kognita-governance', 'required');
+    if (chats === 2) {
+      // The retry itself is released with ALLOW, and the model then asks for an ordinary mounted read.
+      res.statusCode = 200;
+      return res.end(JSON.stringify({ outcome: 'ALLOW', governance: { outcome: 'ALLOW', decisionId: 'd2', evidenceId: 'e2', citations: ['rule'] },
+        choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_note', arguments: '{}' } }] } }] }));
+    }
+    // The first call, and the one after the tool ran, are both held so their checkpoints can be inspected.
+    res.statusCode = 403;
+    return res.end(JSON.stringify({ outcome: 'HUMAN_APPROVAL', governance: { outcome: 'HUMAN_APPROVAL', approvalId: String(chats),
+      decisionId: `d${chats}`, evidenceId: `e${chats}`, citations: ['rule'], expiresAt: later } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  // Present a loopback-only network namespace to checkIsolation without needing root.
+  const realReaddir = fs.readdirSync; const realInterfaces = os.networkInterfaces;
+  fs.readdirSync = (path, ...rest) => path === '/sys/class/net' ? ['lo'] : realReaddir(path, ...rest);
+  os.networkInterfaces = () => ({ lo: [{ address: '127.0.0.1', internal: true }] });
+  syncBuiltinESMExports();
+  t.after(() => { Object.assign(fs, { readdirSync: realReaddir }); Object.assign(os, { networkInterfaces: realInterfaces }); syncBuiltinESMExports(); });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const store = new InMemoryCheckpointStore();
+  const runtime = new GovernedRuntime({ checkpointStore: store,
+    manifest: { agentId: 'agent', useCase: 'research', authorityLevel: 'Act with approval', stepCap: 3 },
+    gateway: new KognitaGatewayClient({ gatewayUrl: url, delegationId: 'd' }),
+    dispatcher: new KognitaMcpDispatcher({ proxyUrl: `${url}/mcp`, delegationId: 'd', tools: ['read_note'] }) });
+  const options = { workloadToken: 'temporary-identity' };
+  const first = await runtime.run({ model: 'fixture', messages: [], principalId: 'alice', purpose: 'research', runId: 'run', ...options });
+  assert.equal(first.status, 'suspended');
+  // The released continuation must expose its handle: the third model call (after the tool ran)
+  // must itself call handle.consumeStep(), so the next checkpoint's budget reflects two real steps.
+  const second = await runtime.resumeFromCheckpoint(first.checkpoint.checkpointId, 'proof', options);
+  assert.equal(second.status, 'suspended');
+  assert.equal(second.checkpoint.state.steps, 2);
+  assert.equal(second.checkpoint.state.remainingSteps, 1);
 });

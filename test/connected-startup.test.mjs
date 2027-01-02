@@ -18,32 +18,37 @@ function network(names, interfaces) {
   os.networkInterfaces = () => interfaces;
   syncBuiltinESMExports();
 }
+// Every network call goes through the global fetch, never a per-client hook, so the spy that proves
+// "nothing was sent" must replace globalThis.fetch itself.
 function clean(t) {
   const before = { ...process.env };
   for (const name of Object.keys(process.env)) if (secrets.test(name)) delete process.env[name];
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async target => { calls.push(String(target)); throw new Error('offline'); };
   t.after(() => {
     for (const name of Object.keys(process.env)) if (!(name in before)) delete process.env[name];
     Object.assign(process.env, before);
     Object.assign(fs, { readdirSync: real.readdirSync });
     Object.assign(os, { networkInterfaces: real.networkInterfaces });
     syncBuiltinESMExports();
+    globalThis.fetch = realFetch;
   });
+  return calls;
 }
 function build(mcp, gatewayUrl = url) {
-  const calls = [];
-  const fetch = async target => { calls.push(String(target)); throw new Error('offline'); };
-  const gateway = new KognitaGatewayClient({ gatewayUrl, delegationId: 'd', fetch });
-  const dispatcher = mcp ? new KognitaMcpDispatcher({ proxyUrl: url + '/mcp', delegationId: 'd', tools: ['read_note'], fetch })
-    : new GovernedToolDispatcher({ proxyUrl: url, fetch });
+  const gateway = new KognitaGatewayClient({ gatewayUrl, delegationId: 'd' });
+  const dispatcher = mcp ? new KognitaMcpDispatcher({ proxyUrl: url + '/mcp', delegationId: 'd', tools: ['read_note'] })
+    : new GovernedToolDispatcher({ proxyUrl: url });
   const make = () => new GovernedRuntime({ gateway, dispatcher, checkpointStore: new InMemoryCheckpointStore(),
     manifest: { agentId: 'a', useCase: 'p', authorityLevel: 'Act with approval', stepCap: 1 } });
-  return { calls, make };
+  return { make };
 }
 const input = { model: 'm', messages: [{ role: 'user', content: 'hi' }], principalId: 'alice', purpose: 'p', workloadToken: 'w' };
 
 test('a provider credential stops start, run and resume', async t => {
-  clean(t);
-  const { calls, make } = build(false);
+  const calls = clean(t);
+  const { make } = build(false);
   for (const name of ['OPENAI_API_KEY', 'KOGNITA_MCP_NOTES']) {
     const runtime = make();
     process.env[name] = 'secret-value';
@@ -58,8 +63,8 @@ test('a provider credential stops start, run and resume', async t => {
 });
 
 test('a network route stops start, run and resume', { skip: process.platform !== 'linux' }, async t => {
-  clean(t);
-  const { calls, make } = build(true);
+  const calls = clean(t);
+  const { make } = build(true);
   network(['lo'], loopback);
   const runtime = make();
   for (const [names, interfaces] of [
@@ -77,6 +82,18 @@ test('a network route stops start, run and resume', { skip: process.platform !==
   assert.deepEqual(calls, []);
   network(['lo'], loopback);
   make();
+});
+
+// Proves the fetch stub actually observes a call, so the `calls` assertions above are
+// meaningful rather than trivially passing because nothing could ever reach the stub.
+test('a clean run with valid isolation does reach the stubbed gateway fetch', { skip: process.platform !== 'linux' }, async t => {
+  const calls = clean(t);
+  const { make } = build(true);
+  network(['lo'], loopback);
+  const runtime = make();
+  await assert.rejects(runtime.run(input));
+  assert.ok(calls.length > 0);
+  network(['lo'], loopback);
 });
 
 test('the doctor command applies both checks before contacting Kognita', async t => {
