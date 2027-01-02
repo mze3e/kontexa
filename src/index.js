@@ -1,7 +1,7 @@
 // Kontexa: open-source agent runtime that runs alone or governed by Kognita.
 // Part of the Kognita ecosystem. Early alpha scaffold.
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 export function describe() {
   return {
