@@ -24,5 +24,5 @@ test("CLI --version", () => {
 
 test("CLI info", () => {
   const out = execFileSync(process.execPath, [cli, "info"], { encoding: "utf8" });
-  assert.match(out, /version: 0\.2\.0/);
+  assert.match(out, /version: 0\.2\.1/);
 });
