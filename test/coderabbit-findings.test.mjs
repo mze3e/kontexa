@@ -91,6 +91,21 @@ test('r5014662809: an HTTP 202 suspension keeps the approval ID nested in the re
   await assert.rejects(runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research' }), /Missing Kognita approval ID/);
 });
 
+// CodeRabbit: a non-delegated client cannot prove its own write is on hold, so an unbound HUMAN_APPROVAL
+// must stop the run for reconciliation instead of becoming a recoverable handler failure the model can repeat.
+test('a non-delegated write with an unbound HUMAN_APPROVAL stops the run instead of repeating it', async t => {
+  let calls = 0;
+  const url = await kognita(t, {
+    chat: body => { calls++; return usedTool(body) ? done : callTool('propose', JSON.stringify({ kind: 'working', payload: {} })); },
+    mcp: (body, _req, res, send) => { res.statusCode = 403; send({ jsonrpc: '2.0', id: body.id, error: { code: -32003, message: 'HUMAN_APPROVAL',
+      data: { ...refs, outcome: 'HUMAN_APPROVAL', approvalId: 'ticket', expiresAt: '2099-01-01T00:00:00Z' } } }); }
+  });
+  const { runtime, dispatcher } = system(url); kognos(url, dispatcher);
+  await assert.rejects(runtime.run({ messages: [], model: 'm', workloadToken: 'tok', purpose: 'research' }),
+    error => !error.handlerFailed && /outcome unknown/.test(error.message));
+  assert.equal(calls, 1, 'the model is never asked to repeat a write whose outcome is unknown');
+});
+
 test('r5014662742: child suspension and resumed delegation return every declared reference', async t => {
   const url = await kognita(t, { chat: body => usedTool(body) ? done : callTool(), decide: body => body.toolName === 'pay' && !body.approval ? { outcome: 'HUMAN_APPROVAL', approvalId: 'pay-ap' } : body.toolName === 'agent.delegate' && body.arguments.child.model === 'ask' ? { outcome: 'HUMAN_APPROVAL', approvalId: 'del-ap' } : { outcome: 'ALLOW' } });
   const { runtime, dispatcher } = system(url); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
@@ -230,6 +245,23 @@ test('r5017551436: a child that fails after its tool settles the reservation', a
   const { checkpointId } = await runner.delegate({ parentHandle: handle, child: childOf(), ...tokens }); assert.equal(handle.remainingSteps, 4);
   await assert.rejects(runner.resumeDelegation({ checkpointId, approvalId: 'del-ap', approval: 'proof', ...tokens }));
   assert.equal((await store.get(checkpointId)).status, 'resumed'); assert.equal(handle.remainingSteps, 5, '7 minus the two steps the child used');
+});
+
+// CodeRabbit: a terminal close on a mounted write left this branch funding a retry that the closed approval could never use.
+test('a terminally closed mounted delegation settles its reservation instead of retaining a retry surcharge', async t => {
+  const url = await kognita(t, { chat: body => usedTool(body) ? null : callTool() });
+  const { runtime, dispatcher } = system(url, { stepCap: 6 }); const runner = new DelegationRunner({ dispatcher, runtime }); const handle = liveParent(runtime);
+  const child = childOf({ maxSteps: 3 }); const runId = 'child-run';
+  handle.reserveSteps(child.maxSteps, runId); assert.equal(handle.remainingSteps, 3);
+  const parent = { runId: 'parent-run', sessionId: 's', agentId: 'parent', purpose: 'research', subject: 's' };
+  const lineage = { parentRunId: 'parent-run', rootRunId: 'parent-run', delegationDepth: 1 };
+  // A mounted write already committed this approval to a terminal close, so a later model failure
+  // must settle the reservation on actual usage instead of reserving extra steps for a retry no approval will fund.
+  const beforeTool = Object.assign(() => {}, { isClosed: () => false, mountedSent: () => true });
+  await assert.rejects(runner.execute(parent, child, lineage, runId, refs, 'child-token', 'parent-token', undefined, beforeTool),
+    /Kognita gateway request failed/);
+  assert.equal(handle.remainingSteps, 4, '3 remaining plus the 1 unused step refunded on settlement, not retained for a retry surcharge');
+  assert.equal(handle.reservedSteps(runId), 0);
 });
 
 for (const kind of ['memory', 'file']) for (const parentAlive of [true, false]) test(`r5017551430, A2: a failed child approval save keeps the delegation (${kind} store, parent ${parentAlive ? 'active' : 'ended'})`, async t => {

@@ -75,6 +75,23 @@ test('without a checkpoint store an approval still runs a tool once', async t =>
   await assert.rejects(runtime.resume(checkpoint, approval)); assert.equal(sent, 1);
 });
 
+// CodeRabbit: handlerStarted must track actual handler entry, not pre-handler approval consumption,
+// so a transient failure before the handler runs leaves the approval retryable instead of permanently spent.
+test('a failed pre-handler approval consumption leaves a local approval retryable', async t => {
+  const { dispatcher, runtime } = await alone(t, [calls(['send', {}])], { askFirst: ['send'] });
+  let sent = 0; dispatcher.register('send', () => { sent += 1; });
+  const { checkpoint } = await runtime.run(input); const p = checkpoint.pending;
+  const approval = { approvalId: p.approvalId, decisionId: p.decisionId, evidenceId: p.evidenceId };
+  await dispatcher.approvals.decide({ ...p, decision: 'approve', approver: 'Dana' });
+  const claimResuming = dispatcher.approvals.store.claimResuming.bind(dispatcher.approvals.store);
+  let armed = true;
+  dispatcher.approvals.store.claimResuming = async id => { if (armed) { armed = false; throw new Error('store unavailable'); } return claimResuming(id); };
+  await assert.rejects(runtime.resume(checkpoint, approval), /store unavailable/); assert.equal(sent, 0, 'the handler never started');
+  assert.equal((await runtime.resume(checkpoint, approval)).status, 'finished', 'the approval stayed retryable');
+  assert.equal(sent, 1);
+  await assert.rejects(runtime.resume(checkpoint, approval)); assert.equal(sent, 1, 'a spent approval does not run the handler again');
+});
+
 test('a refused or expired approval ends the run', async t => {
   for (const kind of ['deny', 'expire']) {
     const store = new k.InMemoryCheckpointStore(); const approvals = new k.LocalApprovals(kind === 'expire' ? { expiresInMs: 1 } : {});

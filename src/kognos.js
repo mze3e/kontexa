@@ -235,6 +235,7 @@ export class KognosClient {
           // treat the outcome as unknown and require reconciliation instead. Reads stay retryable.
           if (!bound && error.governanceOutcome === 'HUMAN_APPROVAL' && (toolName === 'propose' || toolName === 'apply_proposal')) {
             delete error.governanceOutcome; delete error.approvalId; delete error.decisionId; delete error.evidenceId; delete error.expiresAt;
+            error.writeOutcomeUnknown = true;
           }
           throw error;
         }
@@ -244,7 +245,7 @@ export class KognosClient {
         if (data?.jsonrpc !== '2.0' || data.id !== id || data.error || !Object.hasOwn(data, 'result') || data.result?.isError) throw new Error('MCP request failed');
         const result = scrubSecrets(data.result, [accessToken], { nested: true }); return { result, sourceCitations: citations(result) };
       })()]);
-    } catch (error) { if (this.direct ? error.refusal : error.governanceOutcome) throw error; throw new Error('Kognos MCP request failed'); } finally { this.activeSessions.delete(JSON.stringify([context.runId, context.agentId, context.principalId ?? null])); clearTimeout(timer); controller.abort(); }
+    } catch (error) { if (this.direct ? error.refusal : (error.governanceOutcome || error.writeOutcomeUnknown)) throw error; throw new Error('Kognos MCP request failed'); } finally { this.activeSessions.delete(JSON.stringify([context.runId, context.agentId, context.principalId ?? null])); clearTimeout(timer); controller.abort(); }
   }
 }
 export function registerKognosTools(dispatcher, options) {

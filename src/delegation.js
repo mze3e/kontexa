@@ -100,6 +100,7 @@ export class DelegationRunner {
     let mountedSent = false;
     close.reserveMounted = async () => { mountedSent = true; };
     close.releaseMounted = async () => { mountedSent = false; };
+    close.mountedSent = () => mountedSent;
     let settled = false;
     try { const result = await this.execute(parent, child, lineage, runId, refs, credential, workloadToken, restricted, close); settled = true; await close(); return result; }
     catch (error) {
@@ -209,7 +210,7 @@ export class DelegationRunner {
     } catch (error) {
       const left = runtime.lastRunRemaining ?? child.maxSteps;
       const settle = async () => { if (!await this.#continues(runtime)) this.#settleReservation(parent.runId, runId, left); };
-      if (!settled && beforeTool && !beforeTool.isClosed?.()) {
+      if (!settled && beforeTool && !beforeTool.isClosed?.() && !beforeTool.mountedSent?.()) {
         // The approval reopens and its reservation funds the retry, so charge this attempt on top of it.
         const used = Math.max(0, child.maxSteps - left);
         if (used) {

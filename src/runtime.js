@@ -311,11 +311,12 @@ export class GovernedRuntime {
         unclaimedHandles.delete(handle);
         applySettled?.();
       };
-      // Set as soon as the handler is about to run, so a later failure (even one that happens
-      // after the handler returns) is never mistaken for an approval that never started.
+      // Set only once the handler is actually about to run (after approval consumption itself
+      // has succeeded), so a later failure (even one that happens after the handler returns) is
+      // never mistaken for an approval that never started, and a failed consumption attempt
+      // that never reached the handler stays retryable.
       let handlerStarted = false;
       const claim = async () => {
-        handlerStarted = true;
         await options.beforeHandler?.();
         if (!mounted) activate();
       };
@@ -333,7 +334,7 @@ export class GovernedRuntime {
       const once = options[durableResume] ? null : JSON.stringify([pending.decisionId, pending.evidenceId, pending.argumentsHash]);
       if (once && this.#usedApprovals.has(once)) throw new Error('Approval already used');
       if (once) this.#usedApprovals.add(once);
-      let result; try { result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold); } catch (error) {
+      let result; try { result = await this.tool(state, toolCall, approval, claim, options.afterHandler, options.confirmedHold, () => { handlerStarted = true; }); } catch (error) {
         // Kognita did not confirm the approval, so the tool did not start and a later attempt may use it.
         // Once the handler has started, keep the marker: a later failure, even one that happens
         // after the handler returns, must not permit a second execution.
@@ -373,7 +374,7 @@ export class GovernedRuntime {
     this.emit('RUN_SUSPENDED', { runId: state.context.runId, ...eventCheckpoint, ...refs });
     return { status: 'suspended', checkpoint, ...refs };
   }
-  async tool(state, call, approval, beforeHandler, afterHandler, onNotStarted) {
+  async tool(state, call, approval, beforeHandler, afterHandler, onNotStarted, onHandlerStart) {
     if (!call?.id || !call.function?.name || typeof call.function.arguments !== 'string') throw new Error('Invalid tool call');
     if (state.allowedTools && !state.allowedTools.includes(call.function.name)) throw new Error('Tool outside run allowlist');
     const entry = this.dispatcher.handlers.get(call.function.name);
@@ -391,7 +392,7 @@ export class GovernedRuntime {
       else if (guard) await guard();
       if (beforeHandler) await beforeHandler();
     } : beforeHandler;
-    let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onNotStarted, onRefusal: () => { refused = true; }, onDecision: refs => {
+    let result; try { result = await this.dispatcher.dispatch({ toolName: call.function.name, args, context: state.context, approval, beforeHandler: before, onNotStarted, onHandlerStart, onRefusal: () => { refused = true; }, onDecision: refs => {
       this.emit('TOOL_CALL_START', { runId: state.context.runId, toolCallId: call.id, toolName: call.function.name, ...refs });
       this.emit('TOOL_CALL_ARGS', { runId: state.context.runId, toolCallId: call.id, args: approvalArguments(call.function.name, args, state.context.workloadToken), ...refs });
     } }); } catch (error) { if ((beforeHandler && error.validationFailed) || (!error.handlerFailed && !error.validationFailed)) throw error; result = { status: 'executed', failed: true, result: { error: error.message, ...(this.mode === 'local' ? {} : eventRefs(error)) }, ...eventRefs(error) }; }
