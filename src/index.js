@@ -27,8 +27,9 @@ export * from './sandbox.js';
 export * from './secrets.js';
 export * from './tools.js';
 
-export * from './kognos.js';
+export { MCP_PROTOCOL_VERSION, FIRM_BRAIN_TOOLS, DIRECT_BRAIN_TOOLS, KognosClient, registerKognosTools } from './kognos.js';
 
 export * from './skills.js';
 export * from './routines.js';
 export * from './delegation.js';
+export * from './proxy-tools.js';

@@ -1026,3 +1026,18 @@ test('inbox cards for skills, routines and delegations carry the EVOLVE wording 
   await card('agent.delegate', (runtime, dispatcher) => new DelegationRunner({ dispatcher, runtime }).delegate({ parentHandle: liveParent(runtime), child: childOf(), ...tokens }));
   await card('routine.trigger', (runtime, dispatcher, store) => { const routines = new RoutineRegistry(); routines.register({ ...minute, trigger: { type: 'event', eventName: 'go', schema: {} } }); return new RoutineRunner({ registry: routines, dispatcher, runtime, checkpointStore: store, approvalAdapter: adapter }).fire({ routineId: 'min', triggerId: 't', eventName: 'go', payload: {}, workloadToken: 'tok' }); });
 });
+
+test('failed handoff after a local handler acted cannot reopen its claim', async t => {
+  const url = await kognita(t, { chat: () => callTool(), decide: body => body.approval
+    ? { outcome: 'ALLOW' } : { outcome: 'HUMAN_APPROVAL', approvalId: 'first' } });
+  let calls = 0;
+  const { runtime, store } = system(url, { pay() {
+    calls++;
+    throw Object.assign(new Error('hold'), { governanceOutcome: 'HUMAN_APPROVAL', approvalId: 'next' });
+  } });
+  const { checkpoint: { checkpointId } } = await runtime.run({ messages: [], model: 'm' });
+  store.handoff = async () => { throw new Error('handoff failed'); };
+  await assert.rejects(runtime.resumeFromCheckpoint(checkpointId, 'proof'), /handoff failed/);
+  await assert.rejects(runtime.resumeFromCheckpoint(checkpointId, 'proof'));
+  assert.equal(calls, 1);
+});

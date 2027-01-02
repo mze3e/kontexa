@@ -1,11 +1,12 @@
 import { checkApprovals, checkStores, keepApprovals } from './step5-common.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { visible } from './common.js';
 import { AUTHORITY_LEVELS } from './evolve.js';
 import { withSpentSteps } from './checkpoints.js';
 
 export function ApprovalCard(checkpoint) {
-  return { checkpointId: checkpoint.checkpointId, approvalId: checkpoint.approvalId, decisionId: checkpoint.decisionId, evidenceId: checkpoint.evidenceId, agentId: checkpoint.agentId, runId: checkpoint.runId, toolName: checkpoint.toolName, argumentSummary: Object.keys(checkpoint.toolArgs && typeof checkpoint.toolArgs === 'object' ? checkpoint.toolArgs : {}).map(key => String(key).slice(0, 100)).slice(0, 20), argumentsHash: checkpoint.argumentsHash ?? checkpoint.resumePayload?.pending?.argumentsHash, citations: checkpoint.citations ?? [], redactedArguments: checkpoint.redactedArguments ?? Object.fromEntries(Object.keys(checkpoint.toolArgs ?? {}).map(key => [key, '[redacted]'])), evolveWording: checkpoint.evolveWording, evolveLevel: checkpoint.evolveLevel, status: checkpoint.status, createdAt: checkpoint.createdAt, expiresAt: checkpoint.expiresAt };
+  return { checkpointId: checkpoint.checkpointId, approvalId: checkpoint.approvalId, decisionId: checkpoint.decisionId, evidenceId: checkpoint.evidenceId, agentId: checkpoint.agentId, runId: checkpoint.runId, toolName: checkpoint.toolName, argumentSummary: Object.keys(checkpoint.toolArgs && typeof checkpoint.toolArgs === 'object' ? checkpoint.toolArgs : {}).map(key => visible(String(key)).slice(0, 100)).slice(0, 20), argumentsHash: checkpoint.argumentsHash ?? checkpoint.resumePayload?.pending?.argumentsHash, citations: checkpoint.citations ?? [], redactedArguments: checkpoint.redactedArguments ?? Object.fromEntries(Object.keys(checkpoint.toolArgs ?? {}).map(key => [visible(key), '[redacted]'])), evolveWording: checkpoint.evolveWording, evolveLevel: checkpoint.evolveLevel, status: checkpoint.status, createdAt: checkpoint.createdAt, expiresAt: checkpoint.expiresAt };
 }
 export class PythonApprovalAdapter {
   constructor({ pythonExecutable = 'python3', module = 'kontexa.approval_bridge', timeoutMs = 10000, env = process.env, transport } = {}) {

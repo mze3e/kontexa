@@ -28,3 +28,4 @@ export * from './kognos.js';
 export * from './skills.js';
 export * from './routines.js';
 export * from './delegation.js';
+export * from './proxy-tools.js';

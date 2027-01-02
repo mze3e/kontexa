@@ -1,6 +1,6 @@
 # How Kontexa and Kognita talk: proposal
 
-Status: agreed in outline. Step 0 is built: Kontexa runs alone or with Kognita, never a mix. The connection to Kognita described here is not built.
+The original contract below describes the released packages. See the implementation notes at the end for the mounted tool path and the opt-in delegated model client.
 
 ## What is broken
 
@@ -136,3 +136,120 @@ The other review findings are Kontexa-only fixes: a blocking outcome inside `gov
 2. **How does an approver prove who they are?** I recommend they sign with their own key, as you chose for policy changes, so there is one mechanism. A company sign-in token is the alternative and is easier for people to use.
 3. **Where does the Kognita work go?** It is not on the 1.0 RC1 list. I recommend keeping it out of RC1 so the regulatory work is not delayed.
 4. **Alone, may Kontexa hold a model provider key?** Today it refuses any credential. I recommend allowing one only in this mode, read from the environment and never written to a checkpoint or log.
+
+### Step 4A implementation note
+
+With a connected Kognos mount, pass the live delegation ID as
+`delegationId` to `registerKognosTools` or `KognosClient`. Use the same
+proxy origin and a Kognita-issued run ID. The mounted client sends one
+MCP request with the workload credential. Only a release with decision
+and evidence IDs and citations can return a result. This is opt-in so
+existing deployments retain their current contract while they migrate.
+The mounted path currently exposes whoami, get_context_pack and get_passage.
+
+For a write-enabled mount the client also offers `propose` and
+`apply_proposal`. The first records a signed relationship proposal.
+The second takes the same arguments plus `proposal_id`. It writes the
+note only after separate Kognita approval. A hold stops the call. Retry
+the same request after approval in Kognita. See Kognita's docs/kognos.md
+for the verifier signature and deployment requirements.
+
+Mount registration defaults to reads. Set `allowWrites: true` only in
+trusted deployment configuration for a matching write grant. The proxy
+still verifies delegation and authorizes each action. Changing this setting
+changes the checkpoint profile.
+
+For a mounted tool, resumeFromCheckpoint validates the checkpoint and
+resubmits the exact call through MCP with fresh workload credentials.
+The retry value does not grant approval. Only Kognita can release the
+tool after checking the server-side decision. A new hold transfers the
+continuation to a successor checkpoint. Reconcile an unknown write with
+the operator before retrying.
+
+### Delegated model calls
+
+Configure `KognitaGatewayClient` with `gatewayUrl` and a trusted
+`delegationId`. Supply the agent ID, principal ID,
+purpose and workload token in the run context. Scope the delegation to the
+model. The client requires a gateway acknowledgement and a governed ALLOW
+with decision ID, evidence ID and citations. It refuses missing identity,
+old gateways without acknowledgement and all non-ALLOW outcomes.
+
+The model provider is simulated in the paired HTTP test. Migration of
+general proxy tools and model approval resumption remain separate work.
+
+When a delegated runtime starts without a run ID, it opens one with
+`POST /v1/runs` and an empty JSON object. The gateway binds the root
+delegation to one budget across retries. Explicit IDs still undergo
+server validation. The paired gateway sets 32 calls and one hour per
+delegation. Use a new authorized delegation for a new budget. A refused
+open stops execution before the model call. Use HTTPS outside loopback.
+
+### Authenticated MCP tool calls
+
+A host can select `KognitaMcpDispatcher({proxyUrl, delegationId, tools})`
+with the same delegation as its model client. Use the exact /mcp URL
+and a fixed array of permitted tool names. Each dispatch sends one call
+through Kognita. No local handler executes. A missing attestation or failed
+reply stops the run. Reconcile uncertain effects before trying again.
+
+Run `createProxyToolHandler({credential, tools})` in a separate process
+reachable only from the proxy. Supply a separate randomly generated
+32-byte credential encoded as lowercase hex to that process and Kognita
+only. Use TLS outside loopback. Tool code must scope access to the verified
+identity supplied as the second argument. Return MCP content that the
+agent's field policy permits. Never echo the credential or HTTP headers.
+
+A call that needs approval suspends the run. Kontexa accepts the hold only
+as a complete refusal from the proxy that names one pending approval with
+its decision and evidence. An operator signs the decision in Kognita, as its
+docs/authenticated-mcp.md describes. resumeFromCheckpoint then sends the
+same call again with fresh workload credentials, and no local approval can
+release it. If the approval is still pending, a new checkpoint replaces the
+old one. A refused, failed or uncertain retry closes the checkpoint, so it
+is never sent again. Reconcile it in Kognita first.
+
+This stage supports stateless calls to explicitly named tools. Tool
+discovery, session forwarding, native tool migration, routines and child
+delegation remain outside this dispatcher.
+RoutineRunner and DelegationRunner refuse to be created with it.
+
+### Isolated runtime preflight
+
+Use `kontexa doctor --isolated --gateway http://127.0.0.1:8080` in the
+agent namespace. The runtime with KognitaMcpDispatcher requires a Linux
+network namespace with only loopback and literal loopback endpoints.
+Expose only the two approved relays inside that namespace. The host must
+drop network administration privileges, close inherited sockets, isolate
+the filesystem and restrict relay destinations. The check cannot establish
+these host properties or inspect other local services. A network namespace
+alone cannot restrict which processes can access a local port.
+
+The delegated model runtime also refuses recognized provider credentials
+and backend secrets in the environment before startup and checkpoint resume.
+This check cannot discover arbitrary renamed secrets or keys on disk.
+Standalone local mode keeps its existing credential handling. The ordinary
+doctor command checks reachability without certifying deployment isolation.
+
+### Read-only file backend
+
+Use `createProxyFileHandler({credential, bindings})` on the private tool
+host. Each binding has a host-controlled absolute workspaceRoot, an identity
+containing agentId, principalId, purpose, delegationId and runId, a files
+array of `{path, classification}` with permitted basenames, and a
+maxClassification. Labels are C0, C1 or C2. Startup fails for a missing label,
+a label above maxClassification, restricted (C3) material, or a file that is
+not UTF-8 text. Only use trusted immutable
+source directories during startup. The host loads selected files once
+through the sandboxed reader. It rejects links and serves only that snapshot.
+Restart with fresh bindings to rotate the scope or change contents.
+
+Register file_read and file_list with the agent's proxy dispatcher and
+Kognita deployment. Each reply carries its label. Kognita treats it as a floor,
+classifies the text itself, and withholds the reply when it exceeds the
+approved tool permission or the run ceiling. A C2 reply needs a permission
+with client_data set. The list is limited to approved basenames and
+carries the highest label of its files. Reads take
+a single path. Never put credentials into a published workspace.
+Writes, shell commands, outbound requests, child agents and routines
+are excluded from this backend.

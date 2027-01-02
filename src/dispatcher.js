@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto';
-import { validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
+import { mountedCall, confirmedRefusal, confirmedNotStarted } from './kognos.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { bearer, headerText, validateUrl, rejectCredentials, contextHeaders, references, request } from './common.js';
 import { statedOutcomes, strongestOutcome, outcomeToBoundary } from './evolve.js';
 export class GovernedToolError extends Error { constructor(message, details = {}) { super(message); this.name = 'GovernedToolError'; Object.assign(this, details); } }
 function canonical(value) {
@@ -22,7 +23,7 @@ export class ToolDispatcher {
     this.handlers = new Map();
   }
   register(name, handler, profileHash, validate, normalize, binding = {}) { if (typeof name !== 'string' || !name || typeof handler !== 'function') throw new TypeError('Invalid tool registration'); if (this.handlers.has(name)) throw new Error('Duplicate tool registration'); this.handlers.set(name, { handler, profileHash, validate, normalize, requiredPermissions: binding.requiredPermissions ?? handler.requiredPermissions, requiredScopes: binding.requiredScopes ?? handler.requiredScopes, ...binding }); }
-  async dispatch({ toolName, args, context, approval, onDecision, beforeHandler }) {
+  async dispatch({ toolName, args, context, approval, onDecision, beforeHandler, onNotStarted, onRefusal }) {
     if (typeof toolName !== 'string' || !toolName || !context?.agentId || !context?.runId) throw new GovernedToolError('Tool and run identity are required');
     const keys = ['runId', 'sessionId', 'agentId', 'useCase', 'workloadToken', 'purpose', 'subject', 'location', 'principalId', 'lineage', 'rootRunId', 'scopes', 'entitlements', 'permissions', 'skill', 'profileHash'];
     const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
@@ -33,6 +34,55 @@ export class ToolDispatcher {
     let hash;
     try { args = structuredClone(args); hash = argumentsHash(args); freeze(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { validationFailed: true }); }
     const profileHash = this.handlers.get(toolName)?.profileHash;
+    const invoke = mountedCall(this.handlers.get(toolName)?.handler, toolName);
+    if (invoke) {
+      if (this.mode !== 'kognita') throw new GovernedToolError('Invalid mounted call');
+      // Claim mutating work before sending it. Reads can wait for release.
+      const mutating = toolName === 'propose' || toolName === 'apply_proposal';
+      if (beforeHandler && mutating) await beforeHandler();
+      const metadata = freeze({ argumentsHash: hash, ...(approval ? {
+        approvalId: normalizeApprovalId(approval.approvalId), idempotencyKey: approval.idempotencyKey,
+        decisionId: approval.decisionId, evidenceId: approval.evidenceId
+      } : {}) });
+      let result;
+      try {
+        result = await invoke(args, freeze({ ...context, governance: metadata }));
+      } catch (error) {
+        if (mutating && (confirmedNotStarted(error) || confirmedRefusal(error))) onRefusal?.();
+        if (mutating && confirmedNotStarted(error)) onNotStarted?.();
+        if (!error.governanceOutcome) {
+          // An ambiguous write must stop the continuation until reconciled.
+          if (mutating) throw new GovernedToolError('Kognos write outcome unknown. Reconcile before retrying.');
+          // Recoverable failures allow subsequent tools to run. Claim first.
+          if (beforeHandler) await beforeHandler();
+          throw new GovernedToolError('Kognos MCP request failed', { handlerFailed: true });
+        }
+        const outcome = error.governanceOutcome;
+        const decision = { outcome, evolveBoundary: outcomeToBoundary(outcome),
+          decisionId: error.decisionId, evidenceId: error.evidenceId, citations: error.citations };
+        if (outcome !== 'HUMAN_APPROVAL') {
+          if (onDecision && decision.decisionId && decision.evidenceId) onDecision(decision);
+          throw new GovernedToolError(error.message, decision);
+        }
+        references(decision);
+        if (!error.approvalId) throw new GovernedToolError('Missing proxy approval ID', decision);
+        if (onDecision) onDecision(decision);
+        return { status: 'suspended', ...decision, checkpoint: {
+          decisionId: decision.decisionId, evidenceId: decision.evidenceId,
+          agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash,
+          profileHash, approvalId: error.approvalId, expiresAt: error.expiresAt,
+          requestedAt: new Date().toISOString()
+        } };
+      }
+      const governance = result?.result?._meta?.governance;
+      const refs = references(governance);
+      const outcome = strongestOutcome([governance.outcome, ...statedOutcomes(governance)]);
+      const decision = { ...refs, outcome, evolveBoundary: outcomeToBoundary(outcome) };
+      if (outcome !== 'ALLOW') throw new GovernedToolError('Proxy did not release the tool', decision);
+      if (beforeHandler && !mutating) await beforeHandler();
+      if (onDecision) onDecision(decision);
+      return { status: 'executed', result, ...decision };
+    }
     let data, refs, outcome;
     try {
       data = await this.decision({ toolName, args, hash, context, profileHash, approval }); refs = references(data);
@@ -64,8 +114,86 @@ export class GovernedToolDispatcher extends ToolDispatcher {
   get mode() { return 'kognita'; }
   fork() { return new GovernedToolDispatcher({ proxyUrl: this.url, timeoutMs: this.timeoutMs }); }
   async decision({ toolName, args, hash, context, profileHash, approval }) {
-    const response = await request(`${this.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders({ ...context, workloadToken: undefined }), ...(context.workloadToken ? { Authorization: `Bearer ${context.workloadToken}` } : {}) }, body: JSON.stringify({ ...Object.fromEntries(Object.entries(context).filter(([key]) => key !== 'workloadToken')), toolName, arguments: args, argumentsHash: hash, ...(profileHash ? { profileHash } : {}), ...(approval ? { approval } : {}) }) }, this.timeoutMs);
+    const response = await request(`${this.url}/v1/decide`, { method: 'POST', headers: { 'content-type': 'application/json', ...contextHeaders({ ...context, workloadToken: undefined }), ...(context.workloadToken ? { Authorization: bearer(context.workloadToken) } : {}) }, body: JSON.stringify({ ...Object.fromEntries(Object.entries(context).filter(([key]) => key !== 'workloadToken')), toolName, arguments: args, argumentsHash: hash, ...(profileHash ? { profileHash } : {}), ...(approval ? { approval } : {}) }) }, this.timeoutMs);
     if (!response.ok) throw new Error(`Proxy returned HTTP ${response.status}`);
     return response.json();
+  }
+}
+
+// Only a complete refusal from the proxy that names one pending approval is a hold. Anything else stays uncertain.
+function heldCall(response, data, id) {
+  const hold = data?.error?.data;
+  if (response.status !== 403 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'result') ||
+      data.error.code !== -32003 || data.error.message !== 'HUMAN_APPROVAL' || hold?.outcome !== 'HUMAN_APPROVAL' ||
+      typeof hold.approvalId !== 'string' || !/^[1-9][0-9]*$/.test(hold.approvalId) ||
+      typeof hold.expiresAt !== 'string' || !Number.isFinite(Date.parse(hold.expiresAt))) return null;
+  return { ...references(hold), outcome: 'HUMAN_APPROVAL', evolveBoundary: outcomeToBoundary('HUMAN_APPROVAL'),
+    approvalId: hold.approvalId, expiresAt: hold.expiresAt };
+}
+
+// Explicit allowlist. No local handlers and no decision-then-execute fallback.
+export class KognitaMcpDispatcher extends ToolDispatcher {
+  #delegationId;
+  #endpoint;
+  #allowed = new Set();
+  get mode() { return 'kognita'; }
+  get delegationId() { return this.#delegationId; }
+  get endpoint() { return this.#endpoint; }
+  constructor(config) {
+    super(config);
+    rejectCredentials(config);
+    const url = new URL(validateUrl(config.proxyUrl));
+    if (url.pathname !== '/mcp' || (url.protocol !== 'https:' &&
+        !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) throw new TypeError('Invalid MCP proxy endpoint');
+    if (!Array.isArray(config.tools) || !config.tools.length || typeof config.delegationId !== 'string' ||
+        !config.delegationId.trim() || /[\r\n]/.test(config.delegationId)) throw new TypeError('Invalid delegated MCP configuration');
+    this.#endpoint = url.href;
+    this.#delegationId = config.delegationId;
+    for (const name of config.tools) {
+      if (!/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)?$/.test(name) || typeof name !== 'string') throw new TypeError('Invalid proxy tool');
+      this.#allowed.add(name);
+      const profile = argumentsHash([this.#endpoint, this.#delegationId, name]);
+      super.register(name, () => { throw new Error('Proxy dispatch required'); }, profile, undefined, undefined, { bindingType: 'remote' });
+    }
+  }
+  fork() { throw new GovernedToolError("Nested proxy delegation unavailable"); }
+  async decision() { throw new GovernedToolError("Separate decision calls unavailable"); }
+  register() { throw new Error('Local handlers cannot join the MCP dispatcher'); }
+  async dispatch({ toolName, args, context, beforeHandler, onDecision }) {
+    const entry = this.handlers.get(toolName);
+    if (!this.#allowed.has(toolName) || !entry || entry.profileHash !== argumentsHash([this.#endpoint, this.#delegationId, toolName]))
+      throw new GovernedToolError('Tool not registered');
+    const headers = { agent_name: context.agentId, principal: context.principalId, purpose: context.purpose,
+      run_id: context.runId, delegation_id: this.#delegationId, agent_credential: context.workloadToken,
+      'content-type': 'application/json', 'x-kognita-governance': 'required' };
+    if (Object.values(headers).some(v => typeof v !== 'string' || !v.trim() || /[\r\n]/.test(v)))
+      throw new GovernedToolError('Incomplete MCP identity');
+    bearer(context.workloadToken);
+    for (const [name, value] of Object.entries(headers)) if (name !== 'agent_credential') headerText(value, name);
+    rejectCredentials(args);
+    const id = randomUUID();
+    const body = JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', id, params: { name: toolName, arguments: args } });
+    let hash;
+    try { hash = argumentsHash(args); } catch (cause) { throw new GovernedToolError('Invalid tool arguments', { validationFailed: true }); }
+    if (beforeHandler) await beforeHandler();
+    try {
+      const response = await request(this.#endpoint, { method: 'POST', headers, body }, this.timeoutMs);
+      const data = await response.json();
+      const hold = heldCall(response, data, id);
+      if (hold) {
+        // Kognita states that the call waits, so the tool host was not reached.
+        const { approvalId, expiresAt, ...decision } = hold;
+        onDecision?.(decision);
+        return { status: 'suspended', ...decision, checkpoint: { decisionId: decision.decisionId, evidenceId: decision.evidenceId,
+          agentId: context.agentId, runId: context.runId, toolName, argumentsHash: hash, profileHash: entry.profileHash,
+          approvalId, expiresAt, requestedAt: new Date().toISOString() } };
+      }
+      if (response.status !== 200 || data.id !== id || data.jsonrpc !== '2.0' || Object.hasOwn(data, 'error') ||
+          data.result?.isError || data.result?._meta?.governance?.outcome !== 'ALLOW') throw new Error();
+      const refs = references(data.result._meta.governance);
+      const decision = { ...refs, outcome: 'ALLOW', evolveBoundary: outcomeToBoundary('ALLOW') };
+      onDecision?.(decision);
+      return { ...decision, status: 'executed', result: data.result };
+    } catch { throw new GovernedToolError('MCP execution withheld or uncertain. Reconcile before retrying.'); }
   }
 }
